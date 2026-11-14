@@ -142,3 +142,29 @@ export async function officialNativeKdfKnownAnswer() {
   const hex = Array.from(bits,b=>b.toString(16).padStart(2,'0')).join('');
   return hex === '120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b';
 }
+
+
+/**
+ * OFFICIAL ADMIN FIRST ENROLLMENT, verified by a short-lived ticket issued only
+ * by the OFFICIAL Apps Script Editor. Single insertion: a replay CANNOT replace
+ * an existing credential. Password is processed in the Worker only.
+ * The caller must verify the signed admin ticket, origin, entrance cookie, and
+ * fresh Turnstile token BEFORE calling this function.
+ */
+export async function enrollOfficialAdminCredentialOnce(env, verifiedAdminEmail, newPassword) {
+  const email = subject_(verifiedAdminEmail);
+  const password = password_(newPassword);
+  const pepper = pepper_(env);
+  const salt = crypto.getRandomValues(new Uint8Array(SALT_BYTES));
+  const verifier = await derive_(password, pepper, salt, KDF_ITERATIONS);
+  const now = Math.floor(Date.now() / 1000);
+  const result = await authDb_(env).prepare(`
+    INSERT OR IGNORE INTO auth_credentials
+      (subject, algorithm, iterations, salt_b64url, verifier_b64url, created_at, updated_at, disabled_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, NULL)
+  `).bind(email, KDF_VERSION, KDF_ITERATIONS, b64url_(salt), b64url_(verifier), now, now).run();
+  if (!result?.success) throw new Error('OFFICIAL credential enrollment unavailable');
+  if (Number(result.meta?.changes) !== 1)
+    return {created:false}; // Existing credentials are NEVER overwritten.
+  return {created:true};
+}

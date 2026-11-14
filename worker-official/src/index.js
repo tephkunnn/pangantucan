@@ -1,5 +1,5 @@
 import { officialSessionSchemaReady } from './auth-sessions.js';
-import { officialCredentialSchemaReady, officialNativeKdfKnownAnswer } from './auth-credentials.js';
+import { officialCredentialSchemaReady, officialNativeKdfKnownAnswer, enrollOfficialAdminCredentialOnce } from './auth-credentials.js';
 // 2027 CBMS Pangantucan HRMIS — OFFICIAL CANDIDATE GATEWAY, LOCKED BY DEFAULT.
 // SECURITY NOTE: This is not approved for public applicant traffic. Do not set
 // HRMIS_PORTAL_ENABLED=yes until production GAS authentication, database isolation,
@@ -438,6 +438,126 @@ async function lockedBridgeCheck(request, env) {
   }
 }
 
+
+
+// --- OFFICIAL Admin initial D1 credential enrollment (locked mode only) ---
+// This is not Login. It NEVER creates an HRMIS session, does not open the
+// applicant portal, and accepts no applicant registration. Enable temporarily
+// only via HRMIS_ADMIN_ENROLLMENT_ENABLED=yes in Worker Variables.
+const ADMIN_ENROLL_PATH = '/__official-admin-enroll';
+function adminEnrollEnabled_(env) {
+  return env.HRMIS_ADMIN_ENROLLMENT_ENABLED === 'yes'
+    && env.HRMIS_PORTAL_ENABLED !== 'yes';
+}
+function adminEnrollPage_(env, heading, detail, status=200) {
+  const title=safeHtml(heading);
+  const message=safeHtml(detail);
+  const key=safeHtml(env.TURNSTILE_FORM_SITE_KEY);
+  const showForm=status===200;
+  const form=showForm ? `<form method="POST" action="${ADMIN_ENROLL_PATH}" autocomplete="off">
+    <label>One-time enrollment ticket (from OFFICIAL Apps Script Editor)
+      <textarea name="ticket" rows="4" required maxlength="1500" spellcheck="false" autocomplete="off"></textarea></label>
+    <label>New OFFICIAL Admin password (minimum 12 characters)
+      <input name="password" type="password" required minlength="12" maxlength="256" autocomplete="new-password"></label>
+    <label>Confirm new Admin password
+      <input name="confirm" type="password" required minlength="12" maxlength="256" autocomplete="new-password"></label>
+    <div class="cf-turnstile" data-sitekey="${key}" data-action="register" data-appearance="always"></div>
+    <button type="submit">Enroll first Admin credential</button>
+  </form>` : `<p><a href="/">Return to official pre-launch page</a></p>`;
+  const html=`<!doctype html><html lang="en"><head><meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="robots" content="noindex,nofollow">
+  <title>${title} · 2027 CBMS Pangantucan HRMIS</title>
+  ${showForm?'<script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer></script>':''}
+  <style>body{background:#eaf4f5;color:#153e4c;font:16px/1.55 system-ui;margin:0;padding:20px;min-height:90vh;display:grid;place-items:center}
+    main{box-sizing:border-box;width:min(100%,560px);background:#fff;padding:clamp(20px,5vw,40px);border:1px solid #c6dadd;border-radius:16px}
+    h1{font-size:1.55rem;margin:0 0 12px}p{margin:10px 0 18px}label{display:block;font-weight:600;margin:12px 0}
+    input,textarea{box-sizing:border-box;font:inherit;display:block;width:100%;border:1px solid #a9c3ca;border-radius:8px;padding:11px;margin:6px 0}
+    button{font:inherit;color:#fff;background:#176478;border:0;border-radius:9px;padding:12px 16px;margin-top:14px;width:100%;cursor:pointer}
+    small{color:#4b6470}a{color:#125c74}</style>
+  </head><body><main><h1>${title}</h1><p>${message}</p>${form}
+    <small>OFFICIAL DEVELOPMENT only. This does not open Login or Registration. Never share your ticket or password.</small>
+  </main></body></html>`;
+  return new Response(html,{status,headers:{'content-type':'text/html; charset=utf-8','cache-control':'no-store',
+    'referrer-policy':'no-referrer','x-content-type-options':'nosniff','x-frame-options':'DENY',
+    'content-security-policy':"frame-ancestors 'none'; base-uri 'none'"}});
+}
+async function verifyOfficialAdminTicket_(ticket,env) {
+  // Ticket format: base64url(JSON).base64url(HMAC-SHA256).
+  // Script editor is the ONLY issuer: no network endpoint issues tickets.
+  try {
+    if(typeof ticket!=='string' || ticket.length>1500 || ticket.length<80) return null;
+    const segments=ticket.trim().split('.');
+    if(segments.length!==2) return null;
+    const [encoded,mac]=segments;
+    if(encoded.length>1200) return null;
+    const digest=fromB64url(mac);
+    const payloadBytes=fromB64url(encoded);
+    if(!digest || digest.length!==32 || !payloadBytes || payloadBytes.length>900) return null;
+    const key=await crypto.subtle.importKey('raw',new TextEncoder().encode(env.HRMIS_SHARED_SECRET),
+      {name:'HMAC',hash:'SHA-256'},false,['verify']);
+    if(!(await crypto.subtle.verify('HMAC',key,digest,
+      new TextEncoder().encode('OFFICIAL_ADMIN_ENROLL_V1:'+encoded))))return null;
+    const data=JSON.parse(decodeUtf8(payloadBytes));
+    const now=Date.now();
+    if(data?.v!==1 || data?.aud!=='pangantucan-official-admin-enrollment' ||
+       data?.iss!=='official-gas-editor' || data?.role!=='Admin' ||
+       typeof data.sub!=='string' || data.sub.length>254 ||
+       !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(data.sub) ||
+       data.sub!==data.sub.toLowerCase() ||
+       !Number.isSafeInteger(data.iat) || !Number.isSafeInteger(data.exp) ||
+       data.iat>now+30000 || data.iat<now-15*60*1000 ||
+       data.exp<=now || data.exp>data.iat+15*60*1000 ||
+       !/^[0-9a-f-]{36}$/i.test(String(data.nonce||'')))return null;
+    return data.sub;
+  } catch{return null;}
+}
+async function adminEnroll_(request,env,url){
+  if(!adminEnrollEnabled_(env))return json({ok:false,error:'Not found'},404);
+  if(request.method==='GET')return adminEnrollPage_(env,'OFFICIAL Admin credential enrollment',
+    'Use a fresh one-time authorization ticket generated from the OFFICIAL Apps Script Editor. Set a new unique password for Cloudflare D1 authentication.');
+  if(request.method!=='POST')return json({ok:false,error:'Method not allowed'},405);
+  if(!backendReady(env) || !env.AUTH_DB || !env.AUTH_IP_LIMITER || !env.AUTH_ACCOUNT_LIMITER)
+    return adminEnrollPage_(env,'Enrollment unavailable','Required OFFICIAL security configuration is unavailable.',503);
+  if(typeof env.HRMIS_AUTH_PEPPER!=='string' || env.HRMIS_AUTH_PEPPER.length<48)
+    return adminEnrollPage_(env,'Enrollment unavailable','The OFFICIAL password security secret is not configured.',503);
+  const origin=request.headers.get('origin');
+  if(origin!==url.origin || String(request.headers.get('sec-fetch-site')||'').toLowerCase()==='cross-site')
+    return json({ok:false,error:'Origin not permitted'},403);
+  if(!(request.headers.get('content-type')||'').toLowerCase().startsWith('application/x-www-form-urlencoded'))
+    return json({ok:false,error:'Invalid enrollment form'},415);
+  if(Number(request.headers.get('content-length')||0)>6000) return json({ok:false,error:'Form too large'},413);
+  const ip=String(request.headers.get('cf-connecting-ip')||'unknown').slice(0,100);
+  try{
+    const limited=await env.AUTH_IP_LIMITER.limit({key:'official-admin-first-enroll:'+ip});
+    if(!limited.success)return adminEnrollPage_(env,'Too many attempts','Please contact the authorized administrator.',429);
+    const raw=await readLimited(request.body,6000);
+    if(!raw)return adminEnrollPage_(env,'Enrollment refused','Invalid enrollment request.',400);
+    const form=new URLSearchParams(decodeUtf8(raw));
+    const keys=[...form.keys()];
+    if(keys.some(x=>!['ticket','password','confirm','cf-turnstile-response'].includes(x)))
+      return adminEnrollPage_(env,'Enrollment refused','Unexpected form fields.',400);
+    const challenge=await siteVerify(form.get('cf-turnstile-response'),env.TURNSTILE_FORM_SECRET,'register',request);
+    if(!challenge.ok)return adminEnrollPage_(env,'Verification failed','Please reload and complete human verification again.',403);
+    const email=await verifyOfficialAdminTicket_(form.get('ticket'),env);
+    if(!email)return adminEnrollPage_(env,'Enrollment refused','Invalid or expired authorization ticket.',403);
+    const digest=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(email));
+    const accountBucket='first-enroll:'+encodeB64Url(digest);
+    const userLimited=await env.AUTH_ACCOUNT_LIMITER.limit({key:accountBucket});
+    if(!userLimited.success)return adminEnrollPage_(env,'Too many attempts','Please contact the authorized administrator.',429);
+    const pw=form.get('password'),confirm=form.get('confirm');
+    if(typeof pw!=='string' || pw!==confirm || pw.length<12 || pw.length>256)
+      return adminEnrollPage_(env,'Enrollment refused','Passwords must match and contain at least 12 characters.',400);
+    const outcome=await enrollOfficialAdminCredentialOnce(env,email,pw);
+    if(!outcome.created)return adminEnrollPage_(env,'Credential already enrolled',
+      'An OFFICIAL Admin credential already exists. No password was changed. Do not try to enroll again.',409);
+    return adminEnrollPage_(env,'OFFICIAL Admin credential enrolled',
+      'The password verifier was stored in D1. No session was issued, and the portal remains locked. Disable HRMIS_ADMIN_ENROLLMENT_ENABLED now.',201);
+  }catch{return adminEnrollPage_(env,'Enrollment unavailable',
+    'The OFFICIAL enrollment could not finish. No portal access was granted.',503);}
+}
+// --- End temporary Admin enrollment ---
+
 // --- End Turnstile double protection ---
 
 export default {
@@ -468,6 +588,7 @@ export default {
       return verifyDemoForm(request,env,url);
     // Allowed only after a successful entrance verification; public applicant routes remain blocked.
     if (url.pathname==='/api/bridge-check') return lockedBridgeCheck(request,env);
+    if (url.pathname===ADMIN_ENROLL_PATH) return adminEnroll_(request,env,url);
     // The real index.html and ALL /api/rpc calls remain blocked in locked mode.
     return prelaunch(request,env,url);
   }

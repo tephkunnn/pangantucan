@@ -8,12 +8,13 @@
     "binding": "ASSETS",
     "run_worker_first": true
   },
-  "vars": {
-    "HRMIS_PORTAL_ENABLED": "no",
-    "TURNSTILE_ENTRY_SITE_KEY": "0x4AAAAAAGATF-TqKKsr_tLW",
-    "TURNSTILE_FORM_SITE_KEY": "0x4AAAAAAGATzl_oLY7qrKxO"
-    "HRMIS_TURNSTILE_FORM_TEST_ENABLED": "yes"
-  },
+  "name": "pangantucan",
+"vars": {
+  "HRMIS_PORTAL_ENABLED": "no",
+  "TURNSTILE_ENTRY_SITE_KEY": "YOUR_ENTRANCE_SITE_KEY",
+  "TURNSTILE_FORM_SITE_KEY": "YOUR_FORMS_SITE_KEY",
+  "HRMIS_TURNSTILE_FORM_TEST_ENABLED": "yes"
+}
   "ratelimits": [
     {
       "name": "RPC_LIMITER",

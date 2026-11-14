@@ -192,48 +192,62 @@ async function siteVerify(token, secret, action, request) {
   const value=String(token||'');
   if(!value)return {ok:false,reason:'missing-token'};
   if(value.length>2048)return {ok:false,reason:'invalid-token'};
-  // Cloudflare accepts form-urlencoded Siteverify requests, as in its Workers example.
-  // Do not log secret, token, request body or full Siteverify response.
-  const data=new URLSearchParams({secret,response:value});
-  const ip=request.headers.get('cf-connecting-ip');
-  if(ip)data.set('remoteip',ip);
+  // Cloudflare's documented minimal Siteverify JSON request.
+  // The optional remoteip is deliberately omitted to eliminate one possible
+  // malformed input while investigating a repeatable HTTP 400 response.
+  // The secret and token must NEVER enter logs, HTML, or query strings.
   let r;
   try {
     r=await fetch('https://challenges.cloudflare.com/turnstile/v0/siteverify',{
       method:'POST',
-      headers:{'content-type':'application/x-www-form-urlencoded'},
-      body:data,
+      headers:{'content-type':'application/json','accept':'application/json'},
+      body:JSON.stringify({secret,response:value}),
       signal:AbortSignal.timeout(10000)
     });
   } catch(error) {
     const isTimeout=error && (error.name==='TimeoutError'||error.name==='AbortError');
-    console.warn('[TURNSTILE] Siteverify transport failure:',isTimeout?'timeout':'network');
+    console.warn('[TURNSTILE] Siteverify transport:',isTimeout?'timeout':'network');
     return {ok:false,reason:isTimeout?'siteverify-timeout':'siteverify-network'};
   }
-  if(!r.ok){
-    console.warn('[TURNSTILE] Siteverify HTTP status:',r.status);
-    return {ok:false,reason:'siteverify-http',status:r.status};
-  }
+  // Read JSON even on HTTP 400: the earlier Worker dropped the actual reason
+  // by returning before parsing Cloudflare's error response.
+  const status=r.status;
+  const type=(r.headers.get('content-type')||'').toLowerCase();
+  const ray=(r.headers.get('cf-ray')||'').replace(/[^A-Za-z0-9-]/g,'').slice(0,50);
   let proof;
-  try{proof=await r.json();}
-  catch{
-    console.warn('[TURNSTILE] Siteverify non-JSON response');
-    return {ok:false,reason:'siteverify-nonjson'};
+  try {
+    proof=await r.json();
+  } catch {
+    // Log only bounded, non-sensitive metadata, never the response body.
+    console.warn('[TURNSTILE] Siteverify non-JSON:',{status,type:type.slice(0,64),ray});
+    return {ok:false,reason:r.ok?'siteverify-nonjson':'siteverify-http-nonjson',status};
   }
-  if(!proof || typeof proof!=='object')return {ok:false,reason:'siteverify-nonjson'};
-  if(proof.success!==true){
-    const codes=Array.isArray(proof['error-codes'])?proof['error-codes']:[];
-    // Log ONLY documented error-code labels, never any secret/token.
-    console.warn('[TURNSTILE] Siteverify rejected:',codes.filter(c=>typeof c==='string'&&/^[a-z-]{1,40}$/.test(c)).slice(0,5).join(','));
+  if(!proof || typeof proof!=='object')
+    return {ok:false,reason:r.ok?'siteverify-nonjson':'siteverify-http-nonjson',status};
+  const codes=Array.isArray(proof['error-codes'])
+    ? proof['error-codes'].filter(c=>typeof c==='string'&&/^[a-z-]{1,40}$/.test(c)).slice(0,5) : [];
+  // Only Cloudflare-defined labels and response metadata are safe to log.
+  if(!r.ok || proof.success!==true) {
+    console.warn('[TURNSTILE] Siteverify response:',{status,codes,ray});
     if(codes.includes('invalid-input-secret')||codes.includes('missing-input-secret'))
       return {ok:false,reason:'secret-key-invalid'};
     if(codes.includes('timeout-or-duplicate'))return {ok:false,reason:'token-expired-or-reused'};
     if(codes.includes('invalid-input-response')||codes.includes('missing-input-response'))
       return {ok:false,reason:'invalid-token'};
+    if(codes.includes('bad-request'))return {ok:false,reason:'bad-request'};
     if(codes.includes('internal-error'))return {ok:false,reason:'siteverify-internal'};
+    if(!r.ok) {
+      // Edge-generated JSON error pages can indicate a distinct infrastructure
+      // problem. Only expose the numeric 1xxx Cloudflare error number.
+      const title=String(proof.title||'');
+      const edge=title.match(/\b(?:Error\s+)?(1\d{3})\b/i);
+      if(edge)return {ok:false,reason:'siteverify-edge',edge:Number(edge[1])};
+      return {ok:false,reason:'siteverify-http',status};
+    }
     return {ok:false,reason:'verification-rejected'};
   }
-  // Strict hostname + action binding. A token for another widget cannot pass.
+  if(!r.ok)return {ok:false,reason:'siteverify-http',status};
+  // Strict hostname + action binding. A token from another widget cannot pass.
   if(String(proof.hostname||'').toLowerCase()!==new URL(request.url).hostname.toLowerCase())
     return {ok:false,reason:'hostname-mismatch'};
   if(proof.action!==action)return {ok:false,reason:'action-mismatch'};
@@ -241,21 +255,27 @@ async function siteVerify(token, secret, action, request) {
 }
 const TURNSTILE_REASON_LABELS=Object.freeze({
   'missing-token':'TS01 — No verification token was received. Reload and complete the challenge.',
-  'invalid-token':'TS02 — The verification token was invalid. Reload and retry.',
-  'secret-key-invalid':'TS03 — The private Secret Key does not match a valid Turnstile widget. The administrator must check the widget pair.',
-  'hostname-mismatch':'TS04 — The verified hostname does not match this website. Check the Turnstile widget hostname.',
-  'action-mismatch':'TS05 — The challenge action does not match the form. Reload and retry.',
-  'siteverify-network':'TS06-NET — Worker could not connect to Cloudflare Siteverify. Check Worker observability logs.',
-  'siteverify-timeout':'TS06-TIMEOUT — Cloudflare Siteverify request timed out. Retry a new challenge.',
-  'siteverify-nonjson':'TS06-JSON — Cloudflare Siteverify response could not be parsed. Check Worker logs.',
-  'siteverify-internal':'TS06-INTERNAL — Cloudflare Siteverify reported an internal error. Retry a new challenge.',
+  'invalid-token':'TS02 — Token missing, malformed or rejected. Reload and retry with a fresh verification.',
+  'secret-key-invalid':'TS03 — Secret Key was rejected. Check that this widget and Secret Key belong to the same Turnstile widget.',
+  'hostname-mismatch':'TS04 — Token hostname does not match the official site. Check the widget hostname.',
+  'action-mismatch':'TS05 — Token action does not match the form. Reload and retry.',
+  'siteverify-network':'TS06-NET — Worker could not connect to Cloudflare Siteverify. Check Worker logs.',
+  'siteverify-timeout':'TS06-TIMEOUT — Cloudflare Siteverify request timed out. Retry.',
+  'siteverify-nonjson':'TS06-JSON — Unexpected successful response format from Siteverify.',
+  'siteverify-internal':'TS06-INTERNAL — Siteverify reported an internal error. Retry.',
+  'bad-request':'TS09-BAD-REQUEST — Siteverify reports malformed verification request. Check Worker logs.',
   'verification-rejected':'TS07 — Cloudflare did not approve the verification. Please retry.',
   'token-expired-or-reused':'TS08 — Token expired or already used. Reload and retry.'
 });
 function safeTurnstileReason(result){
-  if(result?.reason==='siteverify-http'){
+  if(result?.reason==='siteverify-http' || result?.reason==='siteverify-http-nonjson'){
     const status=Number(result.status);
-    return 'TS06-HTTP-'+(Number.isInteger(status)&&status>=100&&status<=599?status:'UNKNOWN')+' — Siteverify returned an HTTP error. Check Worker logs.';
+    const code=Number.isInteger(status)&&status>=100&&status<=599?status:'UNKNOWN';
+    return 'TS06-HTTP-'+code+(result.reason==='siteverify-http-nonjson'?'-NONJSON':'')+' — Siteverify returned an HTTP error. Check Worker logs for Cloudflare Ray ID.';
+  }
+  if(result?.reason==='siteverify-edge'){
+    const edge=Number(result.edge);
+    return 'TS06-EDGE-'+(Number.isInteger(edge)&&edge>=1000&&edge<=1999?edge:'UNKNOWN')+' — Cloudflare edge rejected the Siteverify request. Check Worker logs.';
   }
   return TURNSTILE_REASON_LABELS[result?.reason]||TURNSTILE_REASON_LABELS['verification-rejected'];
 }
@@ -389,7 +409,7 @@ export default {
     if(request.method!=='GET') return json({ok:false,error:'Method not allowed'},405);
     return json({ok:true,environment:'official',portalEnabled:portalEnabled(env),
       turnstileConfigured:turnstileReady(env),formTestEnabled:env.HRMIS_TURNSTILE_FORM_TEST_ENABLED==='yes',
-      backendConfigured:backendReady(env),build:'2026-11-14-official-locked-turnstile-4'});
+      backendConfigured:backendReady(env),build:'2026-11-14-official-locked-turnstile-5'});
   }
   // IMPORTANT: when the applicant portal is CLOSED, human verification can still
   // be tested on THIS SAME OFFICIAL Worker. No operational HRMIS routes are enabled.

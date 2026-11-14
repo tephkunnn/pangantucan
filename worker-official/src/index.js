@@ -400,6 +400,39 @@ function noPortalConfigPage(){
     {status:200,headers:{'content-type':'text/html; charset=utf-8','cache-control':'no-store','x-frame-options':'DENY'}});
 }
 
+
+// OFFICIAL DEVELOPMENT: read-only signed bridge check while public HRMIS stays locked.
+// Requires an already verified entrance cookie; never accepts applicants or credentials.
+async function lockedBridgeCheck(request, env) {
+  if (request.method !== 'GET') return json({ok:false,error:'Method not allowed'},405);
+  if (!backendReady(env)) return json({ok:false,bridgeConnected:false,error:'Backend configuration incomplete'},503);
+  if (!env.RPC_LIMITER) return json({ok:false,bridgeConnected:false,error:'Rate limiter unavailable'},503);
+  const ip=String(request.headers.get('cf-connecting-ip')||'unknown').slice(0,100);
+  try {
+    const quota=await env.RPC_LIMITER.limit({key:'bridge-readonly:'+ip});
+    if (!quota.success) return json({ok:false,error:'Too many requests; try later'},429);
+    const payload=JSON.stringify({fn:'systemHealth',args:[],ts:Date.now(),nonce:crypto.randomUUID()});
+    const signature=await sign(payload,env.HRMIS_SHARED_SECRET);
+    const remote=await fetch(env.GAS_WEB_APP_URL,{
+      method:'POST',redirect:'follow',headers:{'content-type':'text/plain; charset=utf-8'},
+      body:JSON.stringify({payload,signature}),signal:AbortSignal.timeout(15000)
+    });
+    if (!remote.ok) return json({ok:false,bridgeConnected:false,error:'Backend HTTP check failed'},502);
+    const responseBytes=await readLimited(remote.body,128*1024);
+    if (responseBytes===null) return json({ok:false,bridgeConnected:false,error:'Unexpected backend response size'},502);
+    const parsed=JSON.parse(decodeUtf8(responseBytes));
+    const health=parsed && parsed.ok===true ? parsed.value : null;
+    if (!health || health.ok!==true || health.databaseType!=='OFFICIAL' || health.schemaValid!==true)
+      return json({ok:false,bridgeConnected:false,error:'Signed backend check did not pass'},502);
+    // Refuse to call the bridge healthy if operational RPC is not still locked.
+    if (health.operationalRpcEnabled!==false)
+      return json({ok:false,bridgeConnected:true,backendLocked:false,error:'Backend lock is not enabled; review required'},409);
+    return json({ok:true,bridgeConnected:true,database:'OFFICIAL',schemaValid:true,backendLocked:true});
+  } catch {
+    return json({ok:false,bridgeConnected:false,error:'Secure bridge check unavailable'},502);
+  }
+}
+
 // --- End Turnstile double protection ---
 
 export default {
@@ -428,6 +461,8 @@ export default {
     }
     if(url.pathname.startsWith('/__turnstile-test/')&&env.HRMIS_TURNSTILE_FORM_TEST_ENABLED==='yes')
       return verifyDemoForm(request,env,url);
+    // Allowed only after a successful entrance verification; public applicant routes remain blocked.
+    if (url.pathname==='/api/bridge-check') return lockedBridgeCheck(request,env);
     // The real index.html and ALL /api/rpc calls remain blocked in locked mode.
     return prelaunch(request,env,url);
   }

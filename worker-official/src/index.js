@@ -146,7 +146,7 @@ small{display:block;color:#586f78;margin-top:16px}</style>
 <button type="submit">Continue to HRMIS</button></form>
 <small>If the verification does not appear, enable JavaScript, check your connection, or contact the HRMIS support team.</small>
 </main></body></html>`;
-  return new Response(html, {status:200,headers:{'content-type':'text/html; charset=utf-8','cache-control':'no-store','x-content-type-options':'nosniff','referrer-policy':'no-referrer','x-frame-options':'DENY'}});
+  return new Response(html, {status:200,headers:{'content-type':'text/html; charset=utf-8','cache-control':'no-store','x-content-type-options':'nosniff','referrer-policy':'same-origin','x-frame-options':'DENY'}});
 }
 async function siteVerify(token, secret, action, request) {
   const value=String(token||'');
@@ -230,7 +230,7 @@ function verificationTestPage(env, title, content, status=200) {
   </head><body><main>${content}</main></body></html>`;
   return new Response(markup,{status,headers:{'content-type':'text/html; charset=utf-8',
     'cache-control':'no-store','x-content-type-options':'nosniff',
-    'referrer-policy':'no-referrer','x-frame-options':'DENY',
+    'referrer-policy':'same-origin','x-frame-options':'DENY',
     'content-security-policy':"frame-ancestors 'none'"}});
 }
 function demoPage(env) {
@@ -293,7 +293,7 @@ export default {
     if(request.method!=='GET') return json({ok:false,error:'Method not allowed'},405);
     return json({ok:true,environment:'official',portalEnabled:portalEnabled(env),
       turnstileConfigured:turnstileReady(env),formTestEnabled:env.HRMIS_TURNSTILE_FORM_TEST_ENABLED==='yes',
-      backendConfigured:backendReady(env),build:'2026-11-14-official-locked-turnstile-1'});
+      backendConfigured:backendReady(env),build:'2026-11-14-official-locked-turnstile-2'});
   }
   // IMPORTANT: when the applicant portal is CLOSED, human verification can still
   // be tested on THIS SAME OFFICIAL Worker. No operational HRMIS routes are enabled.

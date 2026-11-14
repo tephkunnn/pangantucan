@@ -1050,6 +1050,12 @@ button:disabled{cursor:not-allowed;filter:saturate(.55);opacity:.65}
  #app .stat,#app .stat-icon{animation:none!important}
 }
 
+
+/* 2027 CBMS Cloudflare bridge: widgets are used only after portal authorization. */
+.hrmis-captcha{display:flex;justify-content:center;align-items:center;margin:12px 0 14px;min-height:0}
+.hrmis-captcha:empty{display:none}
+.hrmis-captcha-error{padding:10px;border:1px solid #e7b6b6;background:#fff0ef;border-radius:10px;color:#a12b28;font-size:12px;line-height:1.45;margin:8px 0 10px}
+@media(max-width:390px){.hrmis-captcha{max-width:100%;overflow:visible}}
 </style>
 </head>
 <body class="login-screen">
@@ -1083,6 +1089,7 @@ button:disabled{cursor:not-allowed;filter:saturate(.55);opacity:.65}
    <div id="portalNote" class="portal-note">Applicant accounts only. Administrator credentials are not accepted here. A fresh Applicant sign-in is always required.</div>
    <input id="email" type="email" placeholder="Email">
    <input id="pw" type="password" placeholder="Password">
+   <div id="hrmis-turnstile-login" class="hrmis-captcha" aria-label="Login human verification"></div>
    <div id="err" class="err"></div>
    <button class="btn" id="goBtn" type="button">Log in</button>
    <button class="link" id="forgotBtn" type="button">Forgot password?</button>
@@ -1091,14 +1098,14 @@ button:disabled{cursor:not-allowed;filter:saturate(.55);opacity:.65}
   </div>
   <div id="s_fp" class="hide">
    <h3 style="margin:0 0 4px">Forgot password</h3><p>Enter your email and we will send you a 6-digit code.</p>
-   <input id="fem" type="email" placeholder="Email"><div id="ferr" class="err"></div>
+   <input id="fem" type="email" placeholder="Email"><div id="hrmis-turnstile-forgot" class="hrmis-captcha" aria-label="Password reset human verification"></div><div id="ferr" class="err"></div>
    <button class="btn" onclick="fpSend()">Send code</button><button class="link" onclick="scr('login')">Back to log in</button>
   </div>
   <div id="s_fp2" class="hide">
    <h3 style="margin:0 0 4px">Reset password</h3><p id="fmsg"></p>
    <input id="fcode" inputmode="numeric" maxlength="6" placeholder="6-digit code">
    <input id="fpw" type="password" placeholder="New password (min 6 characters)"><input id="fpw2" type="password" placeholder="Confirm new password">
-   <div id="f2err" class="err"></div>
+   <div id="hrmis-turnstile-forgot-resend" class="hrmis-captcha" aria-label="Resend code human verification"></div><div id="f2err" class="err"></div>
    <button class="btn" onclick="fpDone()">Reset password</button><button class="link" onclick="fpSend()">Resend code</button><button class="link" onclick="scr('login')">Back to log in</button>
   </div>
   <div id="s_privacy" class="hide">
@@ -1121,7 +1128,7 @@ button:disabled{cursor:not-allowed;filter:saturate(.55);opacity:.65}
     <input id="rpw" type="password" placeholder="Password (min 6 characters)">
     <input id="rpw2" type="password" placeholder="Confirm Password">
    </div>
-   <div id="rerr" class="err"></div><button class="btn" id="rbtn" onclick="doReg()">Register</button><button class="link" onclick="scr('login')">Back to log in</button>
+   <div id="hrmis-turnstile-register" class="hrmis-captcha" aria-label="Registration human verification"></div><div id="rerr" class="err"></div><button class="btn" id="rbtn" onclick="doReg()">Register</button><button class="link" onclick="scr('login')">Back to log in</button>
   </div>
   <div id="s_ver" class="hide">
    <h3 style="margin:0 0 4px">Confirm your email</h3><p id="vmsg"></p>
@@ -1188,6 +1195,7 @@ function bootUi_(){
     if(pw) pw.addEventListener('keydown',function(e){if(e.key==='Enter')submitLogin();});
     setTimeout(initPhClock_,0);
     setTimeout(checkBackendVersion_,250);
+    setTimeout(()=>hrmisShowCaptchaForScreen_('login').catch(e=>clientError_('Human verification: '+e.message)),80);
   }catch(e){
     const status=$('frontendStatus');
     if(status){status.textContent='Frontend failed to initialize: '+e.message;status.classList.add('bad');}
@@ -1219,30 +1227,127 @@ function pumpRunQueue_(){
    .finally(()=>{runActive_--;pumpRunQueue_();});
  }
 }
-function executeRun_(fn,args,attempt){
- return new Promise((ok,no)=>{
+// Cloudflare API adapter for HRMIS Build 1.0.48.
+// Original queue/concurrency and each existing HRMIS call site are preserved.
+// Browser -> same-origin Cloudflare /api/rpc -> signed Google Apps Script backend.
+// This is NOT a direct browser-to-Apps-Script connection.
+const HRMIS_TURNSTILE_ACTIONS_=Object.freeze({login:'login',startRegistration:'register',forgotStart:'forgot'});
+const HRMIS_CAPTCHA_CONTAINERS_=Object.freeze({
+  login:'hrmis-turnstile-login',
+  startRegistration:'hrmis-turnstile-register',
+  forgotStart:'hrmis-turnstile-forgot',
+  forgotStartResend:'hrmis-turnstile-forgot-resend'
+});
+let hrmisWidgetIds_={},hrmisWidgetTokens_={},hrmisCaptchaInit_=null,hrmisFormSiteKey_='';
+function hrmisShowCaptchaError_(message){
+  const parent=$('lbox');
+  if(!parent)return;
+  let node=$('hrmisCaptchaNotice');
+  if(!node){node=document.createElement('div');node.id='hrmisCaptchaNotice';node.className='hrmis-captcha-error';parent.prepend(node);}
+  node.textContent=String(message||'Verification unavailable');
+}
+async function initHrmisCaptcha_(){
+  if(hrmisCaptchaInit_)return hrmisCaptchaInit_;
+  hrmisCaptchaInit_=(async()=>{
+    const resp=await fetch('/api/security-config',{method:'GET',credentials:'same-origin',cache:'no-store'});
+    let data;try{data=await resp.json();}catch{throw new Error('Security configuration is unavailable.');}
+    if(!resp.ok || !data || data.ok!==true || !/^[A-Za-z0-9_-]{10,128}$/.test(String(data.formSiteKey||'')))
+      throw new Error('Human verification is not configured. Please contact the administrator.');
+    if(!window.turnstile){
+      await new Promise((resolve,reject)=>{
+        const script=document.createElement('script');
+        script.src='https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
+        script.async=true;
+        script.onload=resolve;
+        script.onerror=()=>reject(new Error('Cloudflare verification could not be loaded.'));
+        document.head.appendChild(script);
+      });
+    }
+    if(!window.turnstile || typeof window.turnstile.render!=='function')
+      throw new Error('Cloudflare verification is unavailable in this browser.');
+    hrmisFormSiteKey_=String(data.formSiteKey);
+    return true;
+  })().catch(e=>{hrmisCaptchaInit_=null;hrmisShowCaptchaError_(e.message);throw e;});
+  return hrmisCaptchaInit_;
+}
+function hrmisRenderCaptcha_(name){
+  if(Object.prototype.hasOwnProperty.call(hrmisWidgetIds_,name))return hrmisWidgetIds_[name];
+  const host=$(HRMIS_CAPTCHA_CONTAINERS_[name]);
+  if(!host)throw new Error('Missing HRMIS human-verification form: '+name);
+  const action=name==='login'?'login':name==='startRegistration'?'register':'forgot';
+  // Only render after its screen is visible; Cloudflare may not size widgets inside .hide.
+  const widget=window.turnstile.render(host,{
+    sitekey:hrmisFormSiteKey_,action:action,theme:'light',appearance:'always',
+    callback:value=>{hrmisWidgetTokens_[name]=value;},
+    'expired-callback':()=>{hrmisWidgetTokens_[name]='';},
+    'error-callback':()=>{hrmisWidgetTokens_[name]='';}
+  });
+  hrmisWidgetIds_[name]=widget;
+  return widget;
+}
+function hrmisCaptchaForm_(fn){
+ if(fn!=='forgotStart')return fn;
+ return $('s_fp2')&&!$('s_fp2').classList.contains('hide')?'forgotStartResend':'forgotStart';
+}
+async function hrmisShowCaptchaForScreen_(screen){
+ const name=({login:'login',reg:'startRegistration',fp:'forgotStart',fp2:'forgotStartResend'})[screen];
+ if(!name)return;
+ await initHrmisCaptcha_();
+ hrmisRenderCaptcha_(name);
+}
+async function hrmisCaptchaToken_(fn){
+  await initHrmisCaptcha_();
+  const form=hrmisCaptchaForm_(fn);
+  const widget=hrmisRenderCaptcha_(form);
+  const value=String(hrmisWidgetTokens_[form]||window.turnstile.getResponse(widget)||'');
+  if(!value)throw new Error('Please complete the Cloudflare human verification before submitting.');
+  return {form,value};
+}
+function hrmisCaptchaReset_(form){
+  if(!form)return;
+  hrmisWidgetTokens_[form]='';
+  try{window.turnstile.reset(hrmisWidgetIds_[form]);}catch(_){/* widget reset retry via refresh */}
+}
+async function executeRun_(fn,args,attempt){
+  let captcha=null;
   try{
-   if(!(window.google&&google.script&&google.script.run)) throw new Error('The Google Apps Script bridge did not load. Open the deployed Web App URL, not an HTML preview or local file.');
-   const runner=google.script.run.withSuccessHandler(ok).withFailureHandler(e=>{
-    const raw=(e&&e.message)?e.message:String(e||'Server error');
-    const m=raw.replace(/^Error: /,'');
-    if(/Session expired/.test(m)&&token){
-     clearTok();token=null;me=null;portal='applicant';
-     try{$('app').classList.add('hide');$('login').classList.remove('hide');scr('login');setPortal('applicant');}catch(_){}
-     no(new Error('Session expired. Please sign in again.'));return;
+    if(Object.prototype.hasOwnProperty.call(HRMIS_TURNSTILE_ACTIONS_,fn))
+      captcha=await hrmisCaptchaToken_(fn);
+    const controller=new AbortController();
+    const timer=setTimeout(()=>controller.abort(),70000);
+    let response;
+    try{
+      response=await fetch('/api/rpc',{
+        method:'POST',credentials:'same-origin',cache:'no-store',
+        headers:{'content-type':'application/json','accept':'application/json'},
+        body:JSON.stringify({fn:fn,args:args,...(captcha?{turnstileToken:captcha.value}:{})}),
+        signal:controller.signal
+      });
+    }finally{clearTimeout(timer);}
+    let data;
+    try{data=await response.json();}
+    catch{throw new Error('The Cloudflare gateway returned an unexpected response.');}
+    if(!response.ok || !data || data.ok!==true){
+      const message=String(data&&data.error||'Server request failed.');
+      throw new Error(message);
+    }
+    return data.value;
+  }catch(e){
+    let m=e&&e.name==='AbortError'?'Request timed out. Please try again.':String(e&&e.message||e||'Server request failed.');
+    if(/Session expired/i.test(m)&&token){
+      clearTok();token=null;me=null;portal='applicant';
+      try{$('app').classList.add('hide');$('login').classList.remove('hide');scr('login');setPortal('applicant');}catch(_){}
+      throw new Error('Session expired. Please sign in again.');
     }
     if(RUN_READ_ONLY.has(fn)&&attempt<2&&transientServerError_(m)){
-     const wait=700*(attempt+1);
-     setTimeout(()=>executeRun_(fn,args,attempt+1).then(ok,no),wait);
-     return;
+      await new Promise(resolve=>setTimeout(resolve,700*(attempt+1)));
+      return executeRun_(fn,args,attempt+1);
     }
-    no(new Error(m));
-   });
-   const call=runner[fn];
-   if(typeof call!=='function') throw new Error('Server function not available: '+fn);
-   runner[fn](...args);
-  }catch(err){no(err);}
- });
+    throw new Error(m);
+  }finally{
+    // A token is valid for one Siteverify redemption. Reset after every attempt.
+    if(captcha)hrmisCaptchaReset_(captcha.form);
+  }
 }
 const run=(fn,...a)=>new Promise((ok,no)=>{
  runQueue_.push({fn,args:a,ok,no});
@@ -1402,7 +1507,7 @@ function setPortal(p){
 async function restorePortalSession_(p){
  return false;
 }
-function scr(n){['login','privacy','reg','ver','fp','fp2'].forEach(x=>$('s_'+x).classList.toggle('hide',x!==n));$('lbox').classList.toggle('wide',n==='privacy');['err','perr','rerr','verr','ferr','f2err'].forEach(i=>$(i).textContent='');reAnim_($('s_'+n),'panel-enter');}
+function scr(n){['login','privacy','reg','ver','fp','fp2'].forEach(x=>$('s_'+x).classList.toggle('hide',x!==n));$('lbox').classList.toggle('wide',n==='privacy');['err','perr','rerr','verr','ferr','f2err'].forEach(i=>$(i).textContent='');reAnim_($('s_'+n),'panel-enter');hrmisShowCaptchaForScreen_(n).catch(e=>clientError_('Human verification: '+e.message));}
 async function submitLogin(){
  const err=$('err'),btn=$('goBtn');
  err.textContent='';

@@ -137,20 +137,61 @@ function entryPage(env) {
 <style>body{background:#edf6f7;color:#163e49;min-height:100vh;margin:0;display:grid;place-items:center;font:16px system-ui}
 main{background:white;padding:clamp(18px,5vw,38px);border:1px solid #c7e0e3;max-width:450px;width:calc(100% - 48px);border-radius:16px;box-shadow:0 12px 42px #15394c14}
 h1{font-size:23px;margin:0 0 10px}p{line-height:1.5;color:#455c66}button{background:#176475;color:white;border:0;border-radius:8px;padding:13px 24px;font-size:16px;cursor:pointer;width:100%;margin-top:20px}
-small{display:block;color:#586f78;margin-top:16px}</style>
+small{display:block;color:#586f78;margin-top:16px}button:disabled{background:#839fa6;cursor:not-allowed}</style>
+<script>
+// These callbacks only control the visible button. The Worker still verifies
+// the challenge token with Cloudflare on every submission.
+let cbmsEntryReady=false, cbmsEntryReadyAt=0;
+function cbmsEntrySet(ready,message){
+  cbmsEntryReady=!!ready;
+  const button=document.getElementById('cbms-entry-submit');
+  const status=document.getElementById('cbms-entry-status');
+  if(button)button.disabled=!ready;
+  if(status)status.textContent=message;
+}
+function cbmsEntrySuccess(token){
+  cbmsEntryReadyAt=Date.now();
+  cbmsEntrySet(!!token, token?'Verification completed. You may continue.':'Waiting for a verification token.');
+}
+function cbmsEntryExpired(){cbmsEntryReadyAt=0;cbmsEntrySet(false,'Verification expired. Please complete the challenge again.');}
+function cbmsEntryError(errorCode){
+  cbmsEntryReadyAt=0;
+  cbmsEntrySet(false,'Cloudflare verification could not complete (widget code '+String(errorCode||'unknown')+'). Refresh or check widget hostname.');
+  return true;
+}
+function cbmsEntrySubmit(event){
+  if(!cbmsEntryReady || Date.now()-cbmsEntryReadyAt>240000){
+    event.preventDefault();
+    cbmsEntryExpired();
+    if(window.turnstile)window.turnstile.reset();
+    return false;
+  }
+  const tokenInput=event.target.querySelector('input[name="cf-turnstile-response"]');
+  if(!tokenInput || !tokenInput.value){
+    event.preventDefault();
+    cbmsEntrySet(false,'Verification token was not submitted. Please retry.');
+    if(window.turnstile)window.turnstile.reset();
+    return false;
+  }
+  cbmsEntrySet(false,'Validating your verification securely…');
+  return true;
+}
+</script>
 <script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer></script></head>
 <body><main><h1>2027 CBMS Pangantucan HRMIS</h1>
 <p>For security, complete human verification before viewing the official pre-launch page. Applicant login and registration are currently closed.</p>
-<form method="POST" action="/__gate/verify">
-<div class="cf-turnstile" data-sitekey="${key}" data-action="entry" data-appearance="always" data-theme="auto"></div>
-<button type="submit">Continue to HRMIS</button></form>
+<form method="POST" action="/__gate/verify" onsubmit="return cbmsEntrySubmit(event)">
+<div class="cf-turnstile" data-sitekey="${key}" data-action="entry" data-appearance="always" data-theme="auto" data-callback="cbmsEntrySuccess" data-expired-callback="cbmsEntryExpired" data-timeout-callback="cbmsEntryExpired" data-error-callback="cbmsEntryError"></div>
+<p id="cbms-entry-status" role="status" aria-live="polite">Complete the Cloudflare verification to continue.</p>
+<button id="cbms-entry-submit" type="submit" disabled>Continue to pre-launch website</button></form>
 <small>If the verification does not appear, enable JavaScript, check your connection, or contact the HRMIS support team.</small>
 </main></body></html>`;
   return new Response(html, {status:200,headers:{'content-type':'text/html; charset=utf-8','cache-control':'no-store','x-content-type-options':'nosniff','referrer-policy':'same-origin','x-frame-options':'DENY'}});
 }
 async function siteVerify(token, secret, action, request) {
   const value=String(token||'');
-  if(!value || value.length>2048) return false;
+  if(!value) return {ok:false,reason:'missing-token'};
+  if(value.length>2048) return {ok:false,reason:'invalid-token'};
   const data={secret,response:value};
   const ip=request.headers.get('cf-connecting-ip');
   if(ip) data.remoteip=ip;
@@ -159,11 +200,39 @@ async function siteVerify(token, secret, action, request) {
       method:'POST',headers:{'content-type':'application/json'},
       body:JSON.stringify(data),signal:AbortSignal.timeout(10000)
     });
-    if(!r.ok) return false;
+    if(!r.ok) return {ok:false,reason:'verification-unavailable'};
     const proof=await r.json();
-    return proof?.success===true && proof.hostname===new URL(request.url).hostname && proof.action===action;
-  } catch {return false;}
+    if(proof?.success!==true) {
+      const codes=Array.isArray(proof?.['error-codes'])?proof['error-codes']:[];
+      if(codes.includes('invalid-input-secret')||codes.includes('missing-input-secret'))
+        return {ok:false,reason:'secret-key-invalid'};
+      if(codes.includes('timeout-or-duplicate'))return {ok:false,reason:'token-expired-or-reused'};
+      if(codes.includes('invalid-input-response')||codes.includes('missing-input-response'))
+        return {ok:false,reason:'invalid-token'};
+      if(codes.includes('internal-error'))return {ok:false,reason:'verification-unavailable'};
+      return {ok:false,reason:'verification-rejected'};
+    }
+    // Keep these checks strict: a token for another domain or another form
+    // must never open this site. Cloudflare dummy/test keys omit these claims;
+    // use matching REAL widget keys for this official production hostname.
+    if(String(proof.hostname||'').toLowerCase()!==new URL(request.url).hostname.toLowerCase())
+      return {ok:false,reason:'hostname-mismatch'};
+    if(proof.action!==action)return {ok:false,reason:'action-mismatch'};
+    return {ok:true,reason:'verified'};
+  } catch {return {ok:false,reason:'verification-unavailable'};}
 }
+const TURNSTILE_REASON_LABELS=Object.freeze({
+  'missing-token':'TS01 — No verification token was received. Please reload and complete the challenge.',
+  'invalid-token':'TS02 — The verification token was invalid. Please reload and retry.',
+  'secret-key-invalid':'TS03 — Cloudflare secret key is invalid. The site administrator must check the widget keys.',
+  'hostname-mismatch':'TS04 — The verified hostname does not match this site. Check the Turnstile widget hostname.',
+  'action-mismatch':'TS05 — The challenge action did not match the form. Please reload and retry.',
+  'verification-unavailable':'TS06 — Cloudflare verification service could not be reached. Please retry.',
+  'verification-rejected':'TS07 — Cloudflare did not approve the challenge. Please retry.',
+  'token-expired-or-reused':'TS08 — The verification token expired or was already used. Please reload and retry.'
+});
+function safeTurnstileReason(result){return TURNSTILE_REASON_LABELS[result?.reason]||TURNSTILE_REASON_LABELS['verification-rejected'];}
+
 function cookieValue(request, name) {
   const header=request.headers.get('cookie')||'';
   const field=header.split(';').map(x=>x.trim()).find(x=>x.startsWith(name+'='));
@@ -202,8 +271,8 @@ async function onGateVerify(request,env) {
   const body=await readLimited(request.body,4096);
   if(!body) return json({ok:false,error:'Invalid verification request'},413);
   const params=new URLSearchParams(decodeUtf8(body));
-  const passed=await siteVerify(params.get('cf-turnstile-response'),env.TURNSTILE_ENTRY_SECRET,'entry',request);
-  if(!passed) return new Response('Verification failed or expired. Go back, refresh, and try again.',{status:403,headers:{'content-type':'text/plain; charset=utf-8','cache-control':'no-store'}});
+  const result=await siteVerify(params.get('cf-turnstile-response'),env.TURNSTILE_ENTRY_SECRET,'entry',request);
+  if(!result.ok) return new Response(`<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Human verification unsuccessful</title><style>body{background:#edf6f7;color:#163e49;font:16px/1.5 system-ui;margin:0;padding:24px;display:grid;place-items:center;min-height:80vh}main{max-width:520px;background:white;padding:28px;border-radius:14px;border:1px solid #bdd6d9}a{color:#146478}</style><main><h1>Verification was not accepted</h1><p>${safeTurnstileReason(result)}</p><p><a href="/">Go back and retry verification</a></p><small>Applicant registration and login remain closed.</small></main></html>`,{status:403,headers:{'content-type':'text/html; charset=utf-8','cache-control':'no-store','x-content-type-options':'nosniff','referrer-policy':'same-origin','x-frame-options':'DENY'}});
   const until=String(Date.now()+ENTRY_COOKIE_SECONDS*1000);
   const message=until+'.'+crypto.randomUUID();
   const mac=await sign(message,env.TURNSTILE_COOKIE_SECRET);
@@ -265,8 +334,8 @@ async function verifyDemoForm(request,env,url) {
   if([...params.keys()].some(k=>k!=='cf-turnstile-response'))
     return json({ok:false,error:'This is only a verification test; do not send personal details'},400);
   const valid=await siteVerify(params.get('cf-turnstile-response'),env.TURNSTILE_FORM_SECRET,action,request);
-  if(!valid)return verificationTestPage(env,'Verification failed',`<h1>Verification did not pass</h1>
-    <p>Refresh the test page and complete the Cloudflare human verification again.</p>
+  if(!valid.ok)return verificationTestPage(env,'Verification failed',`<h1>Verification did not pass</h1>
+    <p>${safeTurnstileReason(valid)}</p>
     <p><a href="/__turnstile-test">Back to test forms</a></p>`,403);
   return verificationTestPage(env,'Verification passed',`<h1>${action==='login'?'Login':'Registration'} human verification PASSED</h1>
     <p>Cloudflare confirmed a valid human-verification token for this action.</p>
@@ -293,7 +362,7 @@ export default {
     if(request.method!=='GET') return json({ok:false,error:'Method not allowed'},405);
     return json({ok:true,environment:'official',portalEnabled:portalEnabled(env),
       turnstileConfigured:turnstileReady(env),formTestEnabled:env.HRMIS_TURNSTILE_FORM_TEST_ENABLED==='yes',
-      backendConfigured:backendReady(env),build:'2026-11-14-official-locked-turnstile-2'});
+      backendConfigured:backendReady(env),build:'2026-11-14-official-locked-turnstile-3'});
   }
   // IMPORTANT: when the applicant portal is CLOSED, human verification can still
   // be tested on THIS SAME OFFICIAL Worker. No operational HRMIS routes are enabled.
@@ -349,7 +418,7 @@ export default {
     if (Object.hasOwn(CAPTCHA_METHOD_ACTION,body.fn)) {
       const verified=await siteVerify(body.turnstileToken,env.TURNSTILE_FORM_SECRET,
         CAPTCHA_METHOD_ACTION[body.fn],request);
-      if(!verified) return json({ok:false,error:REJECT_CAPTCHA},403);
+      if(!verified.ok) return json({ok:false,error:REJECT_CAPTCHA},403);
     }
     const payload=JSON.stringify({fn:body.fn,args:body.args,ts:Date.now(),nonce:crypto.randomUUID()});
     const signature=await sign(payload,env.HRMIS_SHARED_SECRET);

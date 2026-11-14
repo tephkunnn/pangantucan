@@ -1,4 +1,4 @@
-# 2027 CBMS Pangantucan HRMIS — Official PRE-LAUNCH
+# 2027 CBMS Pangantucan HRMIS — Official LAUNCH
 
 **This is intentionally an inert, non-functional landing page.** It is not approved as a production recruitment portal.
 

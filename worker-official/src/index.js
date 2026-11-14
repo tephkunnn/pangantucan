@@ -81,22 +81,248 @@ function addHeaders(response) {
   return new Response(response.body,{status:response.status,statusText:response.statusText,headers});
 }
 async function prelaunch(request,env,url) {
-  if (url.pathname !== '/' && url.pathname !== '/index.html') return json({ok:false,error:'Portal is not yet open'},404);
-  if (request.method !== 'GET' && request.method !== 'HEAD') return json({ok:false,error:'Portal is not yet open'},503);
-  // No functional applicant UI is exposed while locked.
+  if (url.pathname !== '/' && url.pathname !== '/index.html')
+    return json({ok:false,error:'Portal is not yet open'},404);
+  if (request.method !== 'GET' && request.method !== 'HEAD')
+    return json({ok:false,error:'Portal is not yet open'},405);
+  // Show the existing institutional pre-launch page after entrance verification.
+  // It never exposes registration, login, document uploads, or RPC.
   const splash=new URL('/prelaunch.html',url);
-  return addHeaders(await env.ASSETS.fetch(new Request(splash, {method: request.method})));
+  const response=await env.ASSETS.fetch(new Request(splash, {method: 'GET'}));
+  if (!response.ok) return new Response('Pre-launch page unavailable', {status:503});
+  let html=await response.text();
+  const testLink=env.HRMIS_TURNSTILE_FORM_TEST_ENABLED==='yes'
+    ? `<p class="note"><strong>Security testing only:</strong> Entrance verification passed.
+    You may also <a href="/__turnstile-test">test the Login and Registration human-verification widgets</a>.
+    These forms do not log anyone in or collect applicant information.</p>`
+    : `<p class="note">Human verification passed. The recruitment portal remains closed.</p>`;
+  html=html.replace('</main>', testLink+'</main>');
+  const headers={ 'content-type':'text/html; charset=utf-8', 'cache-control':'no-store',
+    'x-content-type-options':'nosniff','referrer-policy':'no-referrer',
+    'x-frame-options':'DENY', 'content-security-policy':"frame-ancestors 'none'"};
+  return new Response(request.method==='HEAD'?null:html,{status:200,headers});
 }
+
+
+// --- Step 49: Turnstile double protection (locked candidate) ---
+// These checks activate ONLY when HRMIS_PORTAL_ENABLED=yes.
+// A visitor must pass the entry widget and receives a short-lived signed,
+// HttpOnly browser cookie. Login, registration and password-reset requests
+// additionally require a NEW Siteverify token for each submission.
+const ENTRY_COOKIE_NAME = '__Host-cbms-entry';
+const ENTRY_COOKIE_SECONDS = 3600;
+const CAPTCHA_METHOD_ACTION = Object.freeze({
+  login: 'login',
+  startRegistration: 'register',
+  forgotStart: 'forgot'
+});
+const REJECT_CAPTCHA = 'Human verification failed or expired. Please try again.';
+function turnstileReady(env) {
+  return /^[A-Za-z0-9_-]{10,128}$/.test(String(env.TURNSTILE_ENTRY_SITE_KEY || ''))
+      && !String(env.TURNSTILE_ENTRY_SITE_KEY||'').startsWith('PUT_')
+      && /^[A-Za-z0-9_-]{10,128}$/.test(String(env.TURNSTILE_FORM_SITE_KEY || ''))
+      && !String(env.TURNSTILE_FORM_SITE_KEY||'').startsWith('PUT_')
+      && String(env.TURNSTILE_ENTRY_SECRET || '').length >= 20
+      && String(env.TURNSTILE_FORM_SECRET || '').length >= 20
+      && String(env.TURNSTILE_COOKIE_SECRET || '').length >= 48;
+}
+function safeHtml(value) {
+  return String(value).replace(/[&<>"']/g, c => ({'&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;'}[c]));
+}
+function entryPage(env) {
+  const key = safeHtml(env.TURNSTILE_ENTRY_SITE_KEY);
+  const html = `<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Human verification | 2027 CBMS Pangantucan HRMIS</title>
+<style>body{background:#edf6f7;color:#163e49;min-height:100vh;margin:0;display:grid;place-items:center;font:16px system-ui}
+main{background:white;padding:clamp(18px,5vw,38px);border:1px solid #c7e0e3;max-width:450px;width:calc(100% - 48px);border-radius:16px;box-shadow:0 12px 42px #15394c14}
+h1{font-size:23px;margin:0 0 10px}p{line-height:1.5;color:#455c66}button{background:#176475;color:white;border:0;border-radius:8px;padding:13px 24px;font-size:16px;cursor:pointer;width:100%;margin-top:20px}
+small{display:block;color:#586f78;margin-top:16px}</style>
+<script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer></script></head>
+<body><main><h1>2027 CBMS Pangantucan HRMIS</h1>
+<p>For security, complete human verification before viewing the official pre-launch page. Applicant login and registration are currently closed.</p>
+<form method="POST" action="/__gate/verify">
+<div class="cf-turnstile" data-sitekey="${key}" data-action="entry" data-appearance="always" data-theme="auto"></div>
+<button type="submit">Continue to HRMIS</button></form>
+<small>If the verification does not appear, enable JavaScript, check your connection, or contact the HRMIS support team.</small>
+</main></body></html>`;
+  return new Response(html, {status:200,headers:{'content-type':'text/html; charset=utf-8','cache-control':'no-store','x-content-type-options':'nosniff','referrer-policy':'no-referrer','x-frame-options':'DENY'}});
+}
+async function siteVerify(token, secret, action, request) {
+  const value=String(token||'');
+  if(!value || value.length>2048) return false;
+  const data={secret,response:value};
+  const ip=request.headers.get('cf-connecting-ip');
+  if(ip) data.remoteip=ip;
+  try {
+    const r=await fetch('https://challenges.cloudflare.com/turnstile/v0/siteverify', {
+      method:'POST',headers:{'content-type':'application/json'},
+      body:JSON.stringify(data),signal:AbortSignal.timeout(10000)
+    });
+    if(!r.ok) return false;
+    const proof=await r.json();
+    return proof?.success===true && proof.hostname===new URL(request.url).hostname && proof.action===action;
+  } catch {return false;}
+}
+function cookieValue(request, name) {
+  const header=request.headers.get('cookie')||'';
+  const field=header.split(';').map(x=>x.trim()).find(x=>x.startsWith(name+'='));
+  return field ? field.slice(name.length+1) : '';
+}
+function fromB64url(value) {
+  try {
+    if(!/^[A-Za-z0-9_-]+$/.test(value)) return null;
+    const b64=value.replace(/-/g,'+').replace(/_/g,'/');
+    return Uint8Array.from(atob(b64.padEnd(Math.ceil(b64.length/4)*4,'=')), c=>c.charCodeAt(0));
+  } catch{return null;}
+}
+async function cookieValid(request, env) {
+  const cookie=cookieValue(request,ENTRY_COOKIE_NAME);
+  const bits=cookie.split('.');
+  if(bits.length!==3) return false;
+  const [expires,nonce,mac]=bits;
+  const until=Number(expires);
+  if(!/^\d{13}$/.test(expires)|| !/^[0-9a-f-]{36}$/.test(nonce)||
+     !Number.isSafeInteger(until) || until<Date.now() || until>Date.now()+ENTRY_COOKIE_SECONDS*1000) return false;
+  const sig=fromB64url(mac);
+  if(!sig || sig.length!==32) return false;
+  const enc=new TextEncoder();
+  const key=await crypto.subtle.importKey('raw',enc.encode(env.TURNSTILE_COOKIE_SECRET),{name:'HMAC',hash:'SHA-256'},false,['verify']);
+  return crypto.subtle.verify('HMAC',key,sig,enc.encode(expires+'.'+nonce));
+}
+async function onGateVerify(request,env) {
+  if(request.method!=='POST') return json({ok:false,error:'Method not allowed'},405);
+  const url=new URL(request.url);
+  const origin=request.headers.get('origin');
+  if(origin && origin!==url.origin) return json({ok:false,error:'Origin not permitted'},403);
+  if((request.headers.get('sec-fetch-site')||'').toLowerCase()==='cross-site') return json({ok:false,error:'Origin not permitted'},403);
+  if(!(request.headers.get('content-type')||'').toLowerCase().startsWith('application/x-www-form-urlencoded'))
+    return json({ok:false,error:'Invalid verification request'},415);
+  if(Number(request.headers.get('content-length')||0)>4096) return json({ok:false,error:'Invalid verification request'},413);
+  const body=await readLimited(request.body,4096);
+  if(!body) return json({ok:false,error:'Invalid verification request'},413);
+  const params=new URLSearchParams(decodeUtf8(body));
+  const passed=await siteVerify(params.get('cf-turnstile-response'),env.TURNSTILE_ENTRY_SECRET,'entry',request);
+  if(!passed) return new Response('Verification failed or expired. Go back, refresh, and try again.',{status:403,headers:{'content-type':'text/plain; charset=utf-8','cache-control':'no-store'}});
+  const until=String(Date.now()+ENTRY_COOKIE_SECONDS*1000);
+  const message=until+'.'+crypto.randomUUID();
+  const mac=await sign(message,env.TURNSTILE_COOKIE_SECRET);
+  return new Response(null,{status:303,headers:{
+    'location':'/','cache-control':'no-store',
+    'set-cookie':ENTRY_COOKIE_NAME+'='+message+'.'+mac+'; Path=/; Max-Age='+ENTRY_COOKIE_SECONDS+'; Secure; HttpOnly; SameSite=Lax'
+  }});
+}
+function entryRequired(request,env) {
+  const url=new URL(request.url);
+  if(request.method==='GET' && !url.pathname.startsWith('/api/')) return entryPage(env);
+  return json({ok:false,error:'Human verification required. Reload the website.'},403);
+}
+
+// Locked-mode verification demo. These are *not* HRMIS login/registration.
+// No credentials, applicant records, or Google Apps Script calls are accepted here.
+function verificationTestPage(env, title, content, status=200) {
+  const markup=`<!doctype html><html lang="en"><head><meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex,nofollow">
+  <title>${safeHtml(title)} | CBMS HRMIS</title>
+  <script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer></script>
+  <style>body{margin:0;padding:20px;min-height:100vh;display:grid;place-items:center;background:#eef7f8;color:#173b51;font:16px/1.55 system-ui}main{box-sizing:border-box;max-width:760px;width:100%;background:#fff;border:1px solid #c8dce2;border-radius:16px;padding:clamp(22px,4vw,36px)}h1{font-size:25px}h2{font-size:19px}form{border:1px solid #e0e8ea;border-radius:12px;padding:18px;margin:16px 0}button{margin-top:12px;background:#146478;color:#fff;border:0;border-radius:7px;padding:11px 18px;cursor:pointer;font:inherit}a{color:#0d5b75}.note{background:#edf6f9;padding:12px;border-radius:7px}</style>
+  </head><body><main>${content}</main></body></html>`;
+  return new Response(markup,{status,headers:{'content-type':'text/html; charset=utf-8',
+    'cache-control':'no-store','x-content-type-options':'nosniff',
+    'referrer-policy':'no-referrer','x-frame-options':'DENY',
+    'content-security-policy':"frame-ancestors 'none'"}});
+}
+function demoPage(env) {
+  const key=safeHtml(env.TURNSTILE_FORM_SITE_KEY);
+  return verificationTestPage(env,'Turnstile testing',`<h1>Security test — Login & Registration</h1>
+  <p class="note"><strong>This is not an active applicant portal.</strong> No passwords or applicant
+  details will be requested, collected, or sent to Google Apps Script.</p>
+  <form method="POST" action="/__turnstile-test/login"><h2>Login verification test</h2>
+  <div class="cf-turnstile" data-sitekey="${key}" data-action="login" data-appearance="always"></div>
+  <button type="submit">Test login verification</button></form>
+  <form method="POST" action="/__turnstile-test/register"><h2>Registration verification test</h2>
+  <div class="cf-turnstile" data-sitekey="${key}" data-action="register" data-appearance="always"></div>
+  <button type="submit">Test registration verification</button></form>
+  <p><a href="/">Return to official pre-launch page</a></p>`);
+}
+async function verifyDemoForm(request,env,url) {
+  if(request.method!=='POST') return json({ok:false,error:'Method not allowed'},405);
+  const action=url.pathname.slice('/__turnstile-test/'.length);
+  if(action!=='login'&&action!=='register')return json({ok:false,error:'Not found'},404);
+  const origin=request.headers.get('origin');
+  if(origin&&origin!==url.origin)return json({ok:false,error:'Origin not permitted'},403);
+  if((request.headers.get('sec-fetch-site')||'').toLowerCase()==='cross-site')
+    return json({ok:false,error:'Origin not permitted'},403);
+  if(!(request.headers.get('content-type')||'').toLowerCase().startsWith('application/x-www-form-urlencoded'))
+    return json({ok:false,error:'Form must be URL encoded'},415);
+  if(Number(request.headers.get('content-length')||0)>4096)return json({ok:false,error:'Form too large'},413);
+  let b;
+  try {b=await readLimited(request.body,4096);}catch{return json({ok:false,error:'Invalid form'},400);}
+  if(b===null)return json({ok:false,error:'Form too large'},413);
+  let params;
+  try {params=new URLSearchParams(decodeUtf8(b));}catch{return json({ok:false,error:'Invalid form'},400);}
+  if([...params.keys()].some(k=>k!=='cf-turnstile-response'))
+    return json({ok:false,error:'This is only a verification test; do not send personal details'},400);
+  const valid=await siteVerify(params.get('cf-turnstile-response'),env.TURNSTILE_FORM_SECRET,action,request);
+  if(!valid)return verificationTestPage(env,'Verification failed',`<h1>Verification did not pass</h1>
+    <p>Refresh the test page and complete the Cloudflare human verification again.</p>
+    <p><a href="/__turnstile-test">Back to test forms</a></p>`,403);
+  return verificationTestPage(env,'Verification passed',`<h1>${action==='login'?'Login':'Registration'} human verification PASSED</h1>
+    <p>Cloudflare confirmed a valid human-verification token for this action.</p>
+    <p class="note">No HRMIS account was used. Applicant registration and login remain disabled.</p>
+    <p><a href="/__turnstile-test">Test again</a> &nbsp; | &nbsp;
+    <a href="/">Return to official pre-launch page</a></p>`);
+}
+function noPortalConfigPage(){
+  return new Response(`<!doctype html><html lang="en"><meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>2027 CBMS Pangantucan — Pre-launch</title>
+    <style>body{font:16px/1.6 system-ui;background:#eff7f8;color:#173b51;margin:0;min-height:100vh;display:grid;place-items:center;padding:20px}main{background:#fff;max-width:620px;padding:32px;border-radius:14px;border:1px solid #cfdee1}</style>
+    <main><h1>2027 CBMS Pangantucan HRMIS</h1><p>The HRMIS portal is not yet open for applicants.</p>
+    <p>Security verification is being configured. Registration and login remain disabled.</p></main></html>`,
+    {status:200,headers:{'content-type':'text/html; charset=utf-8','cache-control':'no-store','x-frame-options':'DENY'}});
+}
+
+// --- End Turnstile double protection ---
 
 export default {
  async fetch(request,env) {
   const url=new URL(request.url);
   if (url.pathname==='/api/health') {
     if(request.method!=='GET') return json({ok:false,error:'Method not allowed'},405);
-    return json({ok:true,environment:'official-candidate',portalEnabled:portalEnabled(env),backendConfigured:backendReady(env),build:'48c-gateway-candidate-1'});
+    return json({ok:true,environment:'official',portalEnabled:portalEnabled(env),
+      turnstileConfigured:turnstileReady(env),formTestEnabled:env.HRMIS_TURNSTILE_FORM_TEST_ENABLED==='yes',
+      backendConfigured:backendReady(env),build:'2026-11-14-official-locked-turnstile-1'});
   }
-  if (!portalEnabled(env)) return prelaunch(request,env,url);
+  // IMPORTANT: when the applicant portal is CLOSED, human verification can still
+  // be tested on THIS SAME OFFICIAL Worker. No operational HRMIS routes are enabled.
+  if (!portalEnabled(env)) {
+    if(!turnstileReady(env)) {
+      if(url.pathname==='/' && request.method==='GET')return noPortalConfigPage();
+      return json({ok:false,error:'Portal remains locked; Turnstile not fully configured'},503);
+    }
+    if(url.pathname==='/__gate/verify')return onGateVerify(request,env);
+    if(!(await cookieValid(request,env))) {
+      if(request.method==='GET' && (url.pathname==='/'||url.pathname==='/index.html'))return entryPage(env);
+      return json({ok:false,error:'Human verification required; HRMIS portal remains closed'},403);
+    }
+    if(url.pathname==='/__turnstile-test' && env.HRMIS_TURNSTILE_FORM_TEST_ENABLED==='yes') {
+      return request.method==='GET'?demoPage(env):json({ok:false,error:'Method not allowed'},405);
+    }
+    if(url.pathname.startsWith('/__turnstile-test/')&&env.HRMIS_TURNSTILE_FORM_TEST_ENABLED==='yes')
+      return verifyDemoForm(request,env,url);
+    // The real index.html and ALL /api/rpc calls remain blocked in locked mode.
+    return prelaunch(request,env,url);
+  }
   if (!backendReady(env)) return json({ok:false,error:'Official backend is not configured'},503);
+  if (!turnstileReady(env)) return json({ok:false,error:'Turnstile protection is not configured'},503);
+  if (url.pathname==='/__gate/verify') return onGateVerify(request,env);
+  if (!(await cookieValid(request,env))) return entryRequired(request,env);
+  if (url.pathname==='/api/security-config') {
+    if(request.method!=='GET') return json({ok:false,error:'Method not allowed'},405);
+    return json({ok:true,formSiteKey:env.TURNSTILE_FORM_SITE_KEY});
+  }
   if (url.pathname !== '/api/rpc') {
     if (url.pathname.startsWith('/api/')) return json({ok:false,error:'Not found'},404);
     if (request.method!=='GET' && request.method!=='HEAD') return json({ok:false,error:'Method not allowed'},405);
@@ -120,6 +346,11 @@ export default {
     const limit=await rateLimited(request,env,body.fn,body.args);
     if(limit==='missing') return json({ok:false,error:'Gateway rate limits are not configured'},503);
     if(limit==='limit') return json({ok:false,error:'Too many requests. Try again later.'},429);
+    if (Object.hasOwn(CAPTCHA_METHOD_ACTION,body.fn)) {
+      const verified=await siteVerify(body.turnstileToken,env.TURNSTILE_FORM_SECRET,
+        CAPTCHA_METHOD_ACTION[body.fn],request);
+      if(!verified) return json({ok:false,error:REJECT_CAPTCHA},403);
+    }
     const payload=JSON.stringify({fn:body.fn,args:body.args,ts:Date.now(),nonce:crypto.randomUUID()});
     const signature=await sign(payload,env.HRMIS_SHARED_SECRET);
     const backendResponse=await fetch(env.GAS_WEB_APP_URL,{

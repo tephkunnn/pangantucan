@@ -1,4 +1,5 @@
 import { officialSessionSchemaReady } from './auth-sessions.js';
+import { officialCredentialSchemaReady, officialNativeKdfKnownAnswer } from './auth-credentials.js';
 // 2027 CBMS Pangantucan HRMIS — OFFICIAL CANDIDATE GATEWAY, LOCKED BY DEFAULT.
 // SECURITY NOTE: This is not approved for public applicant traffic. Do not set
 // HRMIS_PORTAL_ENABLED=yes until production GAS authentication, database isolation,
@@ -429,7 +430,9 @@ async function lockedBridgeCheck(request, env) {
     if (health.operationalRpcEnabled!==false)
       return json({ok:false,bridgeConnected:true,backendLocked:false,error:'Backend lock is not enabled; review required'},409);
     const sessionStoreReady = await officialSessionSchemaReady(env);
-    return json({ok:true,bridgeConnected:true,database:'OFFICIAL',schemaValid:true,backendLocked:true,sessionStoreReady});
+    const credentialStoreReady = await officialCredentialSchemaReady(env);
+    const nativeKdfReady = await officialNativeKdfKnownAnswer();
+    return json({ok:true,bridgeConnected:true,database:'OFFICIAL',schemaValid:true,backendLocked:true,sessionStoreReady,credentialStoreReady,nativeKdfReady});
   } catch {
     return json({ok:false,bridgeConnected:false,error:'Secure bridge check unavailable'},502);
   }

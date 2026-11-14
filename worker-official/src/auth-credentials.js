@@ -1,0 +1,144 @@
+/**
+ * 2027 CBMS Pangantucan HRMIS — OFFICIAL DEVELOPMENT
+ * INTERNAL password verifier storage (PBKDF2-HMAC-SHA256 via native Web Crypto).
+ *
+ * NOT CONNECTED TO PUBLIC LOGIN OR REGISTRATION.
+ * The Worker must NEVER call enrollOfficialCredential until user identity and
+ * enrollment authorization have been independently verified by the OFFICIAL backend.
+ * The signing/bridge secret and this password pepper MUST be different secrets.
+ * Passwords, peppers, PBKDF2 verifiers, and hashes must never enter logs or browser responses.
+ */
+
+const KDF_VERSION = 'pbkdf2-sha256-v1';
+const KDF_ITERATIONS = 600_000;
+const KDF_BYTES = 32;
+const SALT_BYTES = 24;
+const MIN_PASSWORD_LENGTH = 12;
+const MAX_PASSWORD_BYTES = 1024;
+const encoder = new TextEncoder();
+
+function authDb_(env) {
+  if (!env?.AUTH_DB || typeof env.AUTH_DB.prepare !== 'function') throw new Error('AUTH_DB unavailable');
+  return env.AUTH_DB;
+}
+function pepper_(env) {
+  const value = env?.HRMIS_AUTH_PEPPER;
+  if (typeof value !== 'string' || value.length < 48)
+    throw new Error('HRMIS_AUTH_PEPPER is not configured as a Worker Secret');
+  return value;
+}
+function subject_(email) {
+  if (typeof email !== 'string') throw new Error('Invalid OFFICIAL account subject');
+  const s = email.trim().toLowerCase();
+  if (s.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(s))
+    throw new Error('Invalid OFFICIAL account subject');
+  return s;
+}
+function password_(value) {
+  if (typeof value !== 'string' || value.length < MIN_PASSWORD_LENGTH ||
+      encoder.encode(value).length > MAX_PASSWORD_BYTES || /[\u0000-\u001f\u007f]/.test(value))
+    throw new Error('Password does not meet the OFFICIAL security policy');
+  return value;
+}
+function b64url_(bytes) {
+  let binary = '';
+  for (const b of bytes) binary += String.fromCharCode(b);
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+}
+function decode64_(input, expectedLength) {
+  if (typeof input !== 'string' || !/^[A-Za-z0-9_-]+$/.test(input)) return null;
+  try {
+    const b64 = input.replace(/-/g, '+').replace(/_/g, '/');
+    const raw = atob(b64 + '='.repeat((4 - (b64.length % 4)) % 4));
+    if (raw.length !== expectedLength) return null;
+    return Uint8Array.from(raw, c => c.charCodeAt(0));
+  } catch { return null; }
+}
+function equal32_(a, b) {
+  if (!(a instanceof Uint8Array) || !(b instanceof Uint8Array) ||
+      a.length !== KDF_BYTES || b.length !== KDF_BYTES) return false;
+  // Fixed-length XOR comparison. Both operands are derived/decoded bytes.
+  let difference = 0;
+  for (let i = 0; i < KDF_BYTES; i++) difference |= a[i] ^ b[i];
+  return difference === 0;
+}
+async function derive_(password, pepper, salt, iterations) {
+  // Domain-separated peppered input. Passwords never transmitted to Google Sheets.
+  const material = encoder.encode('pangantucan-hrmis-pbkdf2-v1\u0000' + pepper + '\u0000' + password);
+  const key = await crypto.subtle.importKey('raw', material, {name:'PBKDF2'}, false, ['deriveBits']);
+  return new Uint8Array(await crypto.subtle.deriveBits(
+    {name:'PBKDF2', salt, hash:'SHA-256', iterations}, key, KDF_BYTES * 8));
+}
+
+/** Read only: verifies schema; doesn't read accounts or change any records. */
+export async function officialCredentialSchemaReady(env) {
+  try {
+    const db = authDb_(env);
+    const row = await db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='auth_credentials'").first();
+    if (row?.name !== 'auth_credentials') return false;
+    const list = await db.prepare('PRAGMA table_info(auth_credentials)').all();
+    if (!list?.success || !Array.isArray(list.results)) return false;
+    const fields = new Map(list.results.map(r => [r.name, r]));
+    return ['subject','algorithm','iterations','salt_b64url','verifier_b64url','created_at','updated_at','disabled_at']
+      .every(key => fields.has(key)) && Number(fields.get('subject')?.pk) === 1;
+  } catch { return false; }
+}
+
+/**
+ * INTERNAL ONLY: call ONLY after proof of authorization from OFFICIAL Apps Script.
+ * Not exported as a network handler, and never registered in /api/rpc.
+ * Replaces the verifier for an existing identity after verified reset/migration;
+ * revoke that user's existing sessions in the SAME trusted workflow.
+ */
+export async function enrollOfficialCredential(env, verifiedEmail, plaintextPassword) {
+  const email = subject_(verifiedEmail);
+  const password = password_(plaintextPassword);
+  const pepper = pepper_(env);
+  const salt = crypto.getRandomValues(new Uint8Array(SALT_BYTES));
+  const verifier = await derive_(password, pepper, salt, KDF_ITERATIONS);
+  const now = Math.floor(Date.now()/1000);
+  const result = await authDb_(env).prepare(`
+    INSERT INTO auth_credentials (subject, algorithm, iterations, salt_b64url, verifier_b64url, created_at, updated_at, disabled_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, NULL)
+    ON CONFLICT(subject) DO UPDATE SET algorithm=excluded.algorithm,
+      iterations=excluded.iterations, salt_b64url=excluded.salt_b64url,
+      verifier_b64url=excluded.verifier_b64url, updated_at=excluded.updated_at,
+      disabled_at=NULL
+  `).bind(email, KDF_VERSION, KDF_ITERATIONS, b64url_(salt), b64url_(verifier), now, now).run();
+  if (!result?.success) throw new Error('Could not store OFFICIAL credential verifier');
+  return { stored: true };  // no secret/hash/password in return
+}
+
+/**
+ * INTERNAL ONLY: must be called after rate limiting and entrance challenge;
+ * caller must still re-check user status/role with OFFICIAL Apps Script.
+ * Does not create a session, cannot authorize a user on its own.
+ */
+export async function verifyOfficialCredential(env, suppliedEmail, plaintextPassword) {
+  let email;
+  try { email = subject_(suppliedEmail); password_(plaintextPassword); }
+  catch { return false; }
+  const db = authDb_(env);
+  const pepper = pepper_(env);
+  const row = await db.prepare(
+    'SELECT algorithm, iterations, salt_b64url, verifier_b64url, disabled_at FROM auth_credentials WHERE subject = ? LIMIT 1'
+  ).bind(email).first();
+  // Perform a real dummy KDF for unknown/disabled accounts to reduce timing leaks.
+  const valid = row && row.algorithm === KDF_VERSION && Number(row.iterations) === KDF_ITERATIONS &&
+    row.disabled_at == null;
+  const salt = valid ? decode64_(row.salt_b64url, SALT_BYTES) : null;
+  const expected = valid ? decode64_(row.verifier_b64url, KDF_BYTES) : null;
+  const actual = await derive_(plaintextPassword, pepper,
+    salt || new Uint8Array(SALT_BYTES), KDF_ITERATIONS);
+  return !!(valid && salt && expected && equal32_(expected, actual));
+}
+
+/** A non-secret, no-password native Web Crypto check. No database read/write. */
+export async function officialNativeKdfKnownAnswer() {
+  // PBKDF2-HMAC-SHA256 standard known-answer test, 1 iteration only.
+  const key = await crypto.subtle.importKey('raw', encoder.encode('password'), 'PBKDF2', false, ['deriveBits']);
+  const bits = new Uint8Array(await crypto.subtle.deriveBits({name:'PBKDF2',hash:'SHA-256',
+    salt:encoder.encode('salt'),iterations:1}, key, 256));
+  const hex = Array.from(bits,b=>b.toString(16).padStart(2,'0')).join('');
+  return hex === '120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b';
+}

@@ -10,7 +10,7 @@
  * - Do not enable HRMIS_PORTAL_ENABLED or HRMIS_OFFICIAL_RPC_ENABLED for this stage.
  */
 
-const SESSION_TTL_SECONDS = 2 * 60 * 60;
+const SESSION_TTL_SECONDS = 15 * 60;
 const SESSION_TOKEN_BYTES = 32;
 const TOKEN_PATTERN = /^[A-Za-z0-9_-]{43}$/;
 

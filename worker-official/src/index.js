@@ -1,5 +1,5 @@
 import { officialFirebaseConfigReady, verifyOfficialFirebaseAdminIdentity } from './firebase-identity.js';
-import { officialSessionSchemaReady } from './auth-sessions.js';
+import { officialSessionSchemaReady, createOfficialSession, getOfficialSession, revokeOfficialSession } from './auth-sessions.js';
 import { officialCredentialSchemaReady, officialNativeKdfKnownAnswer, enrollOfficialAdminCredentialOnce } from './auth-credentials.js';
 // 2027 CBMS Pangantucan HRMIS — OFFICIAL CANDIDATE GATEWAY, LOCKED BY DEFAULT.
 // SECURITY NOTE: This is not approved for public applicant traffic. Do not set
@@ -732,6 +732,186 @@ async function firebaseProbe_(request,env,url) {
 }
 // END LOCKED FIREBASE IDENTITY HANDSHAKE.
 
+// --- STEP 50C: OFFICIAL Admin auth + D1 session TEST, not operational HRMIS. ---
+// Intentionally off unless HRMIS_ADMIN_SESSION_TEST_ENABLED=yes AND portal closed.
+// No HRMIS roles are granted via public RPC. No dashboard / applicant data access.
+const ADMIN_TEST_PAGE='/__official-admin-session-test';
+const ADMIN_TEST_API='/api/__official-admin-test/';
+const ADMIN_TEST_COOKIE='__Host-cbms-admin-test';
+const ADMIN_TEST_TTL=15*60;
+function adminSessionTestEnabled_(env){
+  return env.HRMIS_ADMIN_SESSION_TEST_ENABLED==='yes' && env.HRMIS_PORTAL_ENABLED==='no' &&
+    env.HRMIS_OFFICIAL_RPC_ENABLED!=='yes' && env.HRMIS_ADMIN_ENROLLMENT_ENABLED!=='yes' &&
+    env.HRMIS_FIREBASE_IDENTITY_CHECK_ENABLED!=='yes' && officialFirebaseConfigReady(env);
+}
+function adminTestCookie_(token, expire=false){
+  return ADMIN_TEST_COOKIE+'='+(expire?'':token)+'; Path=/; '+
+    (expire?'Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT':'Max-Age='+ADMIN_TEST_TTL)+
+    '; Secure; HttpOnly; SameSite=Strict';
+}
+function adminTestRequestOrigin_(request,url){
+  return request.headers.get('origin')===url.origin &&
+    request.headers.get('x-hrmis-admin-test')==='1' &&
+    request.headers.get('sec-fetch-site')==='same-origin';
+}
+async function adminBackendRole_(email,env){
+  if(!backendReady(env))return false;
+  const payload=JSON.stringify({fn:'officialAdminRoleStatus',args:[email],
+    ts:Date.now(),nonce:crypto.randomUUID()});
+  const signature=await sign(payload,env.HRMIS_SHARED_SECRET);
+  const response=await fetch(env.GAS_WEB_APP_URL,{
+    method:'POST',redirect:'follow',headers:{'content-type':'text/plain; charset=utf-8'},
+    body:JSON.stringify({payload,signature}),signal:AbortSignal.timeout(15000)});
+  if(!response.ok)return false;
+  const bytes=await readLimited(response.body,8*1024);
+  if(!bytes)return false;
+  const data=JSON.parse(decodeUtf8(bytes));
+  return data?.ok===true && data.value?.authorized===true;
+}
+// Live Firebase account status check. Disabled account and revoked-auth-time
+// proof are rejected on the initial sign-in, without a service-account key.
+async function adminFirebaseAccount_(idToken,identity,env){
+  const key=String(env.HRMIS_FIREBASE_WEB_API_KEY||'');
+  if(!/^AIza[A-Za-z0-9_-]{30,80}$/.test(key))return false;
+  const response=await fetch('https://identitytoolkit.googleapis.com/v1/accounts:lookup?key='+encodeURIComponent(key),{
+    method:'POST',headers:{'content-type':'application/json'},
+    body:JSON.stringify({idToken}),cache:'no-store',signal:AbortSignal.timeout(10000)});
+  if(!response.ok)return false;
+  const data=await response.json();
+  if(!Array.isArray(data?.users) || data.users.length!==1)return false;
+  const account=data.users[0];
+  const validSince=Number(account.validSince);
+  return account.localId===identity.uid &&
+    String(account.email||'').trim().toLowerCase()===identity.email &&
+    account.emailVerified===true && account.disabled!==true &&
+    account.validSince!=null && Number.isSafeInteger(validSince) &&
+    identity.authTime>=validSince;
+}
+function adminTestPage_(env){
+  const key=String(env.HRMIS_FIREBASE_WEB_API_KEY||'');
+  if(!/^AIza[A-Za-z0-9_-]{30,80}$/.test(key))return json({ok:false,error:'Firebase not configured'},503);
+  const formKey=safeHtml(env.TURNSTILE_FORM_SITE_KEY);
+  const html=`<!doctype html><html lang="en"><head><meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex,nofollow">
+  <title>Admin session testing | 2027 CBMS Pangantucan</title>
+  <style>body{font:16px/1.55 system-ui;background:#eff7f8;color:#193d4c;padding:22px}main{background:#fff;max-width:540px;margin:auto;padding:24px;border-radius:14px;border:1px solid #bed8dc}label{display:block;margin:12px 0}input,button{font:inherit;padding:10px;width:100%;box-sizing:border-box}button{background:#135d71;color:white;border:0;border-radius:8px;margin-top:14px;cursor:pointer}button:disabled{opacity:.6}small{display:block;margin-top:14px}a{color:#135d71}</style>
+  <script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer></script></head><body>
+  <main><h1>OFFICIAL Admin session test</h1><p><strong>DEVELOPMENT ONLY.</strong> Verifies approved Admin status and tests a 15-minute D1 session. No HRMIS dashboard or records are accessible.</p>
+  <form id="f"><label>Firebase Admin email<input type="email" name="email" autocomplete="username" maxlength="254" required></label>
+  <label>Firebase password<input type="password" name="password" autocomplete="current-password" required></label>
+  <div class="cf-turnstile" data-sitekey="${formKey}" data-action="login" data-appearance="always"></div>
+  <button id="login" type="submit">Test secure Admin sign-in</button></form>
+  <button id="check" type="button">Check session</button><button id="logout" type="button">Log out test session</button>
+  <p id="status" role="status" aria-live="polite"></p><small>Never share credentials, JWTs, cookies, or tokens. This test does not grant HRMIS access.</small>
+  <p><a href="/">Return to pre-launch</a></p></main><script>
+  const API_KEY=${JSON.stringify(key)};
+  const f=document.getElementById('f'),message=document.getElementById('status'),button=document.getElementById('login');
+  async function call(path,body){
+    const options={credentials:'same-origin',cache:'no-store',headers:{'x-hrmis-admin-test':'1'}};
+    if(body!==undefined){options.method='POST';options.headers['content-type']='application/json';options.body=JSON.stringify(body);}
+    const response=await fetch('/api/__official-admin-test/'+path,options);
+    return response.json();
+  }
+  f.addEventListener('submit',async event=>{
+    event.preventDefault();button.disabled=true;message.textContent='Verifying…';
+    const email=f.elements.email.value,password=f.elements.password.value;
+    f.elements.password.value='';
+    const turnstileToken=f.querySelector('[name="cf-turnstile-response"]')?.value||'';
+    if(!turnstileToken){message.textContent='Complete the human verification first.';button.disabled=false;return;}
+    try {
+      const response=await fetch('https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key='+encodeURIComponent(API_KEY),{
+        method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({email,password,returnSecureToken:true}),cache:'no-store'});
+      const result=await response.json();
+      if(!response.ok || typeof result.idToken!=='string')throw Error('Firebase sign-in unsuccessful.');
+      // Tokens are kept only in memory during this request. No browser storage.
+      const authorized=await call('login',{idToken:result.idToken,turnstileToken});
+      message.textContent=authorized.ok && authorized.adminSessionTest===true
+        ? 'Admin authorization passed. D1 session test active for up to 15 minutes. HRMIS access remains CLOSED.'
+        : 'Admin session test rejected. '+(authorized.error||'Contact administrator.');
+    } catch {message.textContent='Authentication test unavailable. Please retry later.';}
+    finally{button.disabled=false;if(window.turnstile)window.turnstile.reset();}
+  });
+  document.getElementById('check').addEventListener('click',async()=>{
+    try{const result=await call('me');message.textContent=result.ok&&result.sessionValid===true
+      ? 'D1 session valid, Admin role active. HRMIS access remains CLOSED.'
+      : 'No valid authorized test session.';}catch{message.textContent='Session check unavailable.';}
+  });
+  document.getElementById('logout').addEventListener('click',async()=>{
+    try{const result=await call('logout',{});message.textContent=result.ok?'Test session signed out.':'Sign-out unavailable.';}
+    catch{message.textContent='Sign-out unavailable.';}
+  });
+  </script></body></html>`;
+  return new Response(html,{status:200,headers:{'content-type':'text/html; charset=utf-8','cache-control':'no-store',
+    'x-frame-options':'DENY','x-content-type-options':'nosniff','referrer-policy':'same-origin',
+    'content-security-policy':"default-src 'none'; script-src 'unsafe-inline' https://challenges.cloudflare.com; frame-src https://challenges.cloudflare.com; connect-src 'self' https://identitytoolkit.googleapis.com https://challenges.cloudflare.com; style-src 'unsafe-inline'; img-src 'self' data: https://challenges.cloudflare.com; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"}});
+}
+async function adminTestRouter_(request,env,url){
+  if(!adminSessionTestEnabled_(env))return json({ok:false,error:'Not found'},404);
+  if(url.pathname===ADMIN_TEST_PAGE)
+    return request.method==='GET'?adminTestPage_(env):json({ok:false,error:'Method not allowed'},405);
+  if(!url.pathname.startsWith(ADMIN_TEST_API))return json({ok:false,error:'Not found'},404);
+  const action=url.pathname.slice(ADMIN_TEST_API.length);
+  if(action==='me' && request.method==='GET'){
+    const token=cookieValue(request,ADMIN_TEST_COOKIE);
+    try{
+      const session=await getOfficialSession(env,token);
+      if(!session)return json({ok:false,sessionValid:false},401);
+      // Recheck OFFICIAL account role/status on every session use.
+      // The email was bound to a verified Firebase identity at session creation.
+      const email=session.userId;
+      if(!await adminBackendRole_(email,env))return json({ok:false,sessionValid:false},403);
+      return json({ok:true,sessionValid:true,adminRoleVerified:true,hrmisAccessGranted:false});
+    }catch{return json({ok:false,sessionValid:false},503);}
+  }
+  if(request.method!=='POST' || (action!=='login' && action!=='logout'))
+    return json({ok:false,error:'Not found'},404);
+  if(!adminTestRequestOrigin_(request,url))return json({ok:false,error:'Origin not permitted'},403);
+  if(action==='logout'){
+    const token=cookieValue(request,ADMIN_TEST_COOKIE);
+    try{if(token)await revokeOfficialSession(env,token);}catch{}
+    const response=json({ok:true,hrmisAccessGranted:false});
+    response.headers.append('set-cookie',adminTestCookie_('',true));
+    return response;
+  }
+  if(!(request.headers.get('content-type')||'').toLowerCase().startsWith('application/json'))
+    return json({ok:false,error:'Expected JSON'},415);
+  if(Number(request.headers.get('content-length')||0)>9000)return json({ok:false,error:'Request too large'},413);
+  if(!env.AUTH_IP_LIMITER||!env.AUTH_ACCOUNT_LIMITER||!env.AUTH_DB)return json({ok:false,error:'Security not configured'},503);
+  try{
+    const ip=String(request.headers.get('cf-connecting-ip')||'unknown').slice(0,100);
+    const limited=await env.AUTH_IP_LIMITER.limit({key:'official-admin-test:'+ip});
+    if(!limited.success)return json({ok:false,error:'Rate limit reached'},429);
+    const bytes=await readLimited(request.body,9000);
+    if(!bytes)return json({ok:false,error:'Invalid request'},400);
+    const body=JSON.parse(decodeUtf8(bytes));
+    if(!body||Object.keys(body).some(k=>!['idToken','turnstileToken'].includes(k))||
+       typeof body.idToken!=='string'||typeof body.turnstileToken!=='string')
+      return json({ok:false,error:'Invalid request'},400);
+    const captcha=await siteVerify(body.turnstileToken,env.TURNSTILE_FORM_SECRET,'login',request);
+    if(!captcha.ok)return json({ok:false,error:'Human verification rejected'},403);
+    const identity=await verifyOfficialFirebaseAdminIdentity(body.idToken,env);
+    if(!identity.ok || !identity.emailVerified || !identity.recentlySignedIn)
+      return json({ok:false,error:'Admin identity not approved'},403);
+    const accountLimit=await env.AUTH_ACCOUNT_LIMITER.limit({key:'official-admin-test:'+identity.uid});
+    if(!accountLimit.success)return json({ok:false,error:'Rate limit reached'},429);
+    if(!await adminFirebaseAccount_(body.idToken,identity,env))
+      return json({ok:false,error:'Firebase account not active or verified'},403);
+    // OFFICIAL backend independently binds email to its protected Admin property.
+    if(!await adminBackendRole_(identity.email,env))
+      return json({ok:false,error:'OFFICIAL Admin role not approved'},403);
+    const session=await createOfficialSession(env,identity.email);
+    const response=json({ok:true,adminSessionTest:true,adminRoleVerified:true,
+      sessionMinutes:15,hrmisAccessGranted:false});
+    response.headers.append('set-cookie',adminTestCookie_(session.token));
+    return response;
+  }catch{
+    return json({ok:false,error:'Admin test authentication unavailable'},503);
+  }
+}
+// --- END STEP 50C. ---
+
+
+
 // --- End temporary Admin enrollment ---
 
 // --- End Turnstile double protection ---
@@ -767,6 +947,8 @@ export default {
     if (url.pathname===ADMIN_ENROLL_PATH) return adminEnroll_(request,env,url);
     if (url.pathname===FIREBASE_PROBE_PAGE || url.pathname===FIREBASE_PROBE_API)
       return firebaseProbe_(request,env,url);
+    if (url.pathname===ADMIN_TEST_PAGE || url.pathname.startsWith(ADMIN_TEST_API))
+      return adminTestRouter_(request,env,url);
     // The real index.html and ALL /api/rpc calls remain blocked in locked mode.
     return prelaunch(request,env,url);
   }

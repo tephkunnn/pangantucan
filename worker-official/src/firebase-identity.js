@@ -81,6 +81,12 @@ export async function verifyOfficialFirebaseAdminIdentity(token,env,{nowSeconds=
   const provider=claims.firebase?.sign_in_provider;
   if(provider!=='password')return {ok:false,code:'unsupported-provider'};
   // No session is created; email_verified is reported only to guide later requirements.
-  return {ok:true,uidMatched:true,emailVerified:claims.email_verified===true,
+  // Additional verified claims are returned to the Worker only. Never serialize
+  // them to the browser or logs. This is NOT, by itself, an authorization grant.
+  const email=typeof claims.email==='string' ? claims.email.trim().toLowerCase() : '';
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length>254)
+    return {ok:false,code:'invalid-email'};
+  return {ok:true,uidMatched:true,uid:claims.sub,email,
+    authTime:claims.auth_time,emailVerified:claims.email_verified===true,
     recentlySignedIn:nowSeconds-claims.auth_time<=10*60};
 }

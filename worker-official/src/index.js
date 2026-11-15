@@ -1098,6 +1098,248 @@ async function adminPreviewRouter_(request,env,url){
 
 // --- End Turnstile double protection ---
 
+// --- STEP 51D: AUTHORIZED READ-ONLY ADMIN DASHBOARD (NO PUBLIC PORTAL). ---
+// This route is entirely independent from /api/rpc and the preview/test sessions.
+// Production operational writes MUST NOT be added to this read-only endpoint.
+const OFFICIAL_ADMIN_DASH_PAGE='/__official-admin-dashboard';
+const OFFICIAL_ADMIN_DASH_API='/api/__official-admin-dashboard/';
+const OFFICIAL_ADMIN_DASH_COOKIE='__Host-cbms-admin-dashboard';
+const OFFICIAL_ADMIN_DASH_SUBJECT='admin-dashboard:';
+const OFFICIAL_ADMIN_DASH_TTL=15*60;
+function officialAdminDashboardEnabled_(env){
+  return env.HRMIS_ADMIN_DASHBOARD_READONLY_ENABLED==='yes' &&
+    env.HRMIS_PORTAL_ENABLED==='no' &&
+    env.HRMIS_OFFICIAL_RPC_ENABLED!=='yes' &&
+    env.HRMIS_ADMIN_DASHBOARD_PREVIEW_ENABLED!=='yes' &&
+    env.HRMIS_ADMIN_SESSION_TEST_ENABLED!=='yes' &&
+    env.HRMIS_ADMIN_ENROLLMENT_ENABLED!=='yes' &&
+    env.HRMIS_FIREBASE_IDENTITY_CHECK_ENABLED!=='yes' &&
+    officialFirebaseConfigReady(env) && backendReady(env);
+}
+function officialAdminDashCookie_(token,expire=false){
+  const attrs='; Path=/; Secure; HttpOnly; SameSite=Strict';
+  if(expire)return OFFICIAL_ADMIN_DASH_COOKIE+'=; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT'+attrs;
+  return OFFICIAL_ADMIN_DASH_COOKIE+'='+token+'; Max-Age='+OFFICIAL_ADMIN_DASH_TTL+attrs;
+}
+function officialAdminDashOrigin_(request,url){
+  return request.headers.get('origin')===url.origin &&
+    request.headers.get('sec-fetch-site')==='same-origin' &&
+    request.headers.get('x-hrmis-admin-dashboard')==='1';
+}
+function officialAdminDashSameOrigin_(request){
+  return request.headers.get('sec-fetch-site')==='same-origin' &&
+    request.headers.get('x-hrmis-admin-dashboard')==='1';
+}
+async function officialAdminDashboardSummary_(email,env){
+  const payload=JSON.stringify({fn:'officialAdminDashboardSummary',args:[email],
+    ts:Date.now(),nonce:crypto.randomUUID()});
+  const signature=await sign(payload,env.HRMIS_SHARED_SECRET);
+  const response=await fetch(env.GAS_WEB_APP_URL,{
+    method:'POST',redirect:'follow',headers:{'content-type':'text/plain; charset=utf-8'},
+    body:JSON.stringify({payload,signature}),signal:AbortSignal.timeout(15000)});
+  if(!response.ok)throw new Error('OFFICIAL backend unavailable');
+  const bytes=await readLimited(response.body,16*1024);
+  if(bytes===null)throw new Error('OFFICIAL response rejected');
+  const parsed=JSON.parse(decodeUtf8(bytes));
+  const value=parsed?.ok===true?parsed.value:null;
+  if(!value||value.ok!==true||value.readOnly!==true||value.databaseType!=='OFFICIAL')
+    throw new Error('OFFICIAL dashboard data unavailable');
+  const names=['Users','Jobs','Applications','Applicants','Trainings'];
+  const counts={};
+  for(const name of names){
+    const n=value.counts?.[name];
+    if(!Number.isSafeInteger(n)||n<0||n>100000000)
+      throw new Error('Invalid dashboard summary');
+    counts[name]=n;
+  }
+  return counts;
+}
+function officialAdminDashboardPage_(env){
+  const firebaseKey=String(env.HRMIS_FIREBASE_WEB_API_KEY||'');
+  if(!/^AIza[A-Za-z0-9_-]{30,80}$/.test(firebaseKey))
+    return json({ok:false,error:'Admin dashboard unavailable'},503);
+  const siteKey=safeHtml(env.TURNSTILE_FORM_SITE_KEY);
+  const html=`<!doctype html><html lang="en"><head><meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="robots" content="noindex,nofollow"><title>Admin Dashboard (read-only) | 2027 CBMS Pangantucan</title>
+  <style>
+  body{font:16px/1.5 system-ui,Arial;background:#eef5f7;color:#163849;margin:0;padding:24px}
+  main{max-width:760px;margin:32px auto;background:white;padding:clamp(20px,5vw,38px);border-radius:16px;border:1px solid #c5d9df}
+  h1{margin:0 0 6px;font-size:clamp(24px,4vw,32px)}p{color:#465d69}
+  label{display:block;margin:16px 0 8px}input,button{font:inherit;box-sizing:border-box}
+  input{display:block;width:100%;padding:12px;border:1px solid #8da9b4;border-radius:7px}
+  button{background:#135d71;color:#fff;border:0;border-radius:8px;padding:12px 18px;cursor:pointer;margin:14px 8px 0 0}
+  button:disabled{opacity:.6;cursor:not-allowed}.note{padding:12px;border-left:4px solid #976e10;background:#fff8e8}
+  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:14px;margin:22px 0}
+  .item{padding:16px;border:1px solid #c7d8dd;border-radius:10px;background:#f7fafb}
+  .item strong{display:block;margin-bottom:8px}.status{min-height:26px;margin-top:18px}
+  [hidden]{display:none!important}a{color:#135d71}small{display:block;margin-top:22px;color:#5a6e77}
+  </style><script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer></script></head>
+  <body><main><h1>2027 CBMS Pangantucan</h1><p><strong>Secure Admin Dashboard (read-only phase)</strong></p>
+  <p class="note"><strong>Controlled operational dashboard — read-only phase.</strong> Aggregate record counts only. No applicant profiles, personnel details,
+  editing, registration or record exports are available. The public Applicant Portal remains closed.</p>
+  <section id="auth"><h2>Authorized Admin sign-in</h2>
+  <form id="f"><label>Email<input name="email" type="email" autocomplete="username" maxlength="254" required></label>
+  <label>Password<input name="password" type="password" autocomplete="current-password" required></label>
+  <div class="cf-turnstile" data-sitekey="${siteKey}" data-action="login" data-appearance="always"></div>
+  <button id="sign" type="submit">Secure Admin sign-in</button></form></section>
+  <section id="dash" hidden><h2>Authorization status</h2>
+  <div class="grid"><div class="item"><strong>Admin identity</strong><span id="identity">Verified</span></div>
+  <div class="item"><strong>D1 session</strong>Valid; expires after up to 15 minutes</div>
+  <div class="item"><strong>OFFICIAL Admin role</strong>Rechecked for each dashboard request</div>
+  <div class="item"><strong>Operational access</strong>Public portal closed; summary read-only</div></div>
+  <h2>OFFICIAL database overview</h2><p>Summary counts only; no personal records are displayed.</p>
+  <div class="grid" id="summary" aria-live="polite">
+  <div class="item"><strong>Registered accounts</strong><span id="sumUsers">—</span></div>
+  <div class="item"><strong>Job postings</strong><span id="sumJobs">—</span></div>
+  <div class="item"><strong>Applications</strong><span id="sumApplications">—</span></div>
+  <div class="item"><strong>Applicant records</strong><span id="sumApplicants">—</span></div>
+  <div class="item"><strong>Training records</strong><span id="sumTrainings">—</span></div>
+  </div>
+  <button type="button" id="refresh">Refresh dashboard</button>
+  <button type="button" id="logout">Sign out</button></section>
+  <p id="msg" role="status" aria-live="polite" class="status"></p>
+  <small>Never share credentials, tokens, session cookies, or private keys. <a href="/">Return to pre-launch page</a></small>
+  </main><script>
+  const API_KEY=${JSON.stringify(firebaseKey)};
+  const auth=document.getElementById('auth'),dash=document.getElementById('dash'),
+    msg=document.getElementById('msg'),form=document.getElementById('f'),sign=document.getElementById('sign');
+  async function call(action,body){
+    const cfg={credentials:'same-origin',cache:'no-store',headers:{'x-hrmis-admin-dashboard':'1'}};
+    if(body!==undefined){cfg.method='POST';cfg.headers['content-type']='application/json';cfg.body=JSON.stringify(body);}
+    const response=await fetch('/api/__official-admin-dashboard/'+action,cfg);
+    let data;try{data=await response.json();}catch{data={ok:false,error:'Server response unavailable'};}
+    return {ok:response.ok&&data.ok===true,data};
+  }
+  async function refresh(){
+    const result=await call('me');
+    const active=result.ok&&result.data.sessionValid===true&&result.data.adminRoleVerified===true;
+    auth.hidden=active;dash.hidden=!active;
+    msg.textContent=active?'OFFICIAL Admin approved. Read-only dashboard active; public portal CLOSED.':
+      'No valid authorized dashboard session.';
+    if(active)await loadSummary();
+    else clearSummary();
+  }
+  const metricIds=['Users','Jobs','Applications','Applicants','Trainings'];
+  function clearSummary(){for(const name of metricIds)document.getElementById('sum'+name).textContent='—';}
+  async function loadSummary(){
+    clearSummary();
+    const result=await call('summary');
+    if(!result.ok||!result.data||result.data.readOnly!==true){
+      msg.textContent='Dashboard summary unavailable; no records disclosed.';
+      return;
+    }
+    for(const name of metricIds){
+      const count=result.data.counts?.[name];
+      document.getElementById('sum'+name).textContent=Number.isSafeInteger(count)&&count>=0
+        ?count.toLocaleString('en-PH'):'—';
+    }
+  }
+  form.addEventListener('submit',async event=>{
+    event.preventDefault();sign.disabled=true;msg.textContent='Verifying Admin identity…';
+    const email=form.elements.email.value,password=form.elements.password.value;
+    form.elements.password.value='';
+    const captcha=form.querySelector('[name="cf-turnstile-response"]')?.value||'';
+    if(!captcha){msg.textContent='Please complete Cloudflare verification.';sign.disabled=false;return;}
+    try{
+      const response=await fetch('https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key='+encodeURIComponent(API_KEY),{
+        method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({email,password,returnSecureToken:true}),cache:'no-store'});
+      const identity=await response.json();
+      if(!response.ok||typeof identity.idToken!=='string')throw new Error('Firebase sign-in rejected');
+      const verified=await call('login',{idToken:identity.idToken,turnstileToken:captcha});
+      if(!verified.ok)throw new Error('OFFICIAL Admin authorization rejected');
+      await refresh();
+    }catch{msg.textContent='Admin sign-in unavailable or unauthorized.';}
+    finally{sign.disabled=false;if(window.turnstile)window.turnstile.reset();}
+  });
+  document.getElementById('refresh').addEventListener('click',()=>refresh().catch(()=>{msg.textContent='Authorization check unavailable';}));
+  document.getElementById('logout').addEventListener('click',async()=>{
+    try{const result=await call('logout',{});await refresh();
+      msg.textContent=result.ok?'Signed out; dashboard session revoked.':'Sign-out request failed; contact administrator.';
+    }catch{auth.hidden=false;dash.hidden=true;msg.textContent='Sign-out unavailable; contact administrator.';}
+  });
+  refresh().catch(()=>{msg.textContent='Dashboard authorization check unavailable.';});
+  </script></body></html>`;
+  return new Response(html,{status:200,headers:{
+    'content-type':'text/html; charset=utf-8','cache-control':'no-store',
+    'x-content-type-options':'nosniff','x-frame-options':'DENY','referrer-policy':'no-referrer',
+    'content-security-policy':"default-src 'none'; script-src 'unsafe-inline' https://challenges.cloudflare.com; frame-src https://challenges.cloudflare.com; connect-src 'self' https://identitytoolkit.googleapis.com https://challenges.cloudflare.com; style-src 'unsafe-inline'; img-src 'self' data: https://challenges.cloudflare.com; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+  }});
+}
+
+async function officialAdminDashboardRouter_(request,env,url){
+  if(!officialAdminDashboardEnabled_(env))return json({ok:false,error:'Not found'},404);
+  if(url.pathname===OFFICIAL_ADMIN_DASH_PAGE)
+    return request.method==='GET'?officialAdminDashboardPage_(env):json({ok:false,error:'Method not allowed'},405);
+  if(!url.pathname.startsWith(OFFICIAL_ADMIN_DASH_API))return json({ok:false,error:'Not found'},404);
+  const action=url.pathname.slice(OFFICIAL_ADMIN_DASH_API.length);
+  if((action==='me'||action==='summary') && request.method==='GET'){
+    if(!officialAdminDashSameOrigin_(request))return json({ok:false,error:'Not authorized'},403);
+    try{
+      const session=await getOfficialSession(env,cookieValue(request,OFFICIAL_ADMIN_DASH_COOKIE));
+      if(!session||!session.userId.startsWith(OFFICIAL_ADMIN_DASH_SUBJECT))
+        return json({ok:false,sessionValid:false},401);
+      const email=session.userId.slice(OFFICIAL_ADMIN_DASH_SUBJECT.length);
+      // Independently check active OFFICIAL Admin status on EVERY sensitive request.
+      if(!await adminBackendRole_(email,env))return json({ok:false,sessionValid:false},403);
+      if(action==='me')return json({ok:true,sessionValid:true,adminRoleVerified:true,
+        readOnly:true,publicPortalOpen:false,sessionExpiresAt:session.expiresAt});
+      if(!env.RPC_LIMITER)return json({ok:false,error:'Security not configured'},503);
+      const ip=String(request.headers.get('cf-connecting-ip')||'unknown').slice(0,100);
+      const quota=await env.RPC_LIMITER.limit({key:'admin-dash-readonly:'+ip});
+      if(!quota.success)return json({ok:false,error:'Rate limit reached'},429);
+      const counts=await officialAdminDashboardSummary_(email,env);
+      return json({ok:true,readOnly:true,counts});
+    }catch{return json({ok:false,error:'Authorized dashboard unavailable'},503);}
+  }
+  if(request.method!=='POST'||(action!=='login'&&action!=='logout'))
+    return json({ok:false,error:'Not found'},404);
+  if(!officialAdminDashOrigin_(request,url))return json({ok:false,error:'Origin not permitted'},403);
+  if(action==='logout'){
+    const token=cookieValue(request,OFFICIAL_ADMIN_DASH_COOKIE);
+    let revoked=true;
+    try{if(token)revoked=await revokeOfficialSession(env,token);}catch{revoked=false;}
+    const response=json({ok:revoked,readOnly:true},revoked?200:503);
+    response.headers.append('set-cookie',officialAdminDashCookie_('',true));
+    return response;
+  }
+  if(!(request.headers.get('content-type')||'').toLowerCase().startsWith('application/json'))
+    return json({ok:false,error:'Expected JSON'},415);
+  if(Number(request.headers.get('content-length')||0)>9000)
+    return json({ok:false,error:'Request too large'},413);
+  if(!env.AUTH_IP_LIMITER||!env.AUTH_ACCOUNT_LIMITER||!env.AUTH_DB)
+    return json({ok:false,error:'Security not configured'},503);
+  try{
+    const ip=String(request.headers.get('cf-connecting-ip')||'unknown').slice(0,100);
+    const limited=await env.AUTH_IP_LIMITER.limit({key:'admin-dash-login:'+ip});
+    if(!limited.success)return json({ok:false,error:'Rate limit reached'},429);
+    const bytes=await readLimited(request.body,9000);
+    if(!bytes)return json({ok:false,error:'Invalid request'},400);
+    const body=JSON.parse(decodeUtf8(bytes));
+    if(!body||Object.keys(body).some(k=>!['idToken','turnstileToken'].includes(k))||
+       typeof body.idToken!=='string'||typeof body.turnstileToken!=='string')
+      return json({ok:false,error:'Invalid request'},400);
+    const captcha=await siteVerify(body.turnstileToken,env.TURNSTILE_FORM_SECRET,'login',request);
+    if(!captcha.ok)return json({ok:false,error:'Human verification rejected'},403);
+    const identity=await verifyOfficialFirebaseAdminIdentity(body.idToken,env);
+    if(!identity.ok||!identity.emailVerified||!identity.recentlySignedIn)
+      return json({ok:false,error:'Admin identity not approved'},403);
+    const accountLimit=await env.AUTH_ACCOUNT_LIMITER.limit({key:'admin-dash-login:'+identity.uid});
+    if(!accountLimit.success)return json({ok:false,error:'Rate limit reached'},429);
+    if(!await adminFirebaseAccount_(body.idToken,identity,env))
+      return json({ok:false,error:'Firebase account not active or verified'},403);
+    if(!await adminBackendRole_(identity.email,env))
+      return json({ok:false,error:'OFFICIAL Admin role not approved'},403);
+    const session=await createOfficialSession(env,OFFICIAL_ADMIN_DASH_SUBJECT+identity.email);
+    const response=json({ok:true,readOnly:true,adminRoleVerified:true,
+      publicPortalOpen:false,sessionMinutes:15});
+    response.headers.append('set-cookie',officialAdminDashCookie_(session.token));
+    return response;
+  }catch{return json({ok:false,error:'Admin dashboard authentication unavailable'},503);}
+}
+// --- END STEP 51D. ---
+
+
 export default {
  async fetch(request,env) {
   const url=new URL(request.url);
@@ -1133,6 +1375,8 @@ export default {
       return adminTestRouter_(request,env,url);
     if (url.pathname===ADMIN_PREVIEW_PAGE || url.pathname.startsWith(ADMIN_PREVIEW_API))
       return adminPreviewRouter_(request,env,url);
+    if (url.pathname===OFFICIAL_ADMIN_DASH_PAGE || url.pathname.startsWith(OFFICIAL_ADMIN_DASH_API))
+      return officialAdminDashboardRouter_(request,env,url);
     // The real index.html and ALL /api/rpc calls remain blocked in locked mode.
     return prelaunch(request,env,url);
   }

@@ -479,7 +479,7 @@ function adminEnrollPage_(env, heading, detail, status=200) {
     <small>OFFICIAL DEVELOPMENT only. This does not open Login or Registration. Never share your ticket or password.</small>
   </main></body></html>`;
   return new Response(html,{status,headers:{'content-type':'text/html; charset=utf-8','cache-control':'no-store',
-    'referrer-policy':'no-referrer','x-content-type-options':'nosniff','x-frame-options':'DENY',
+    'referrer-policy':'same-origin','x-content-type-options':'nosniff','x-frame-options':'DENY',
     'content-security-policy':"frame-ancestors 'none'; base-uri 'none'"}});
 }
 async function verifyOfficialAdminTicket_(ticket,env) {
@@ -521,8 +521,22 @@ async function adminEnroll_(request,env,url){
     return adminEnrollPage_(env,'Enrollment unavailable','Required OFFICIAL security configuration is unavailable.',503);
   if(typeof env.HRMIS_AUTH_PEPPER!=='string' || env.HRMIS_AUTH_PEPPER.length<48)
     return adminEnrollPage_(env,'Enrollment unavailable','The OFFICIAL password security secret is not configured.',503);
+  // Browser privacy settings may omit Origin on a same-origin form POST.
+  // Require affirmative same-origin evidence; do not allow cross-site or
+  // same-site requests (including untrusted subdomains).
   const origin=request.headers.get('origin');
-  if(origin!==url.origin || String(request.headers.get('sec-fetch-site')||'').toLowerCase()==='cross-site')
+  const fetchSite=String(request.headers.get('sec-fetch-site')||'').toLowerCase();
+  const referer=request.headers.get('referer');
+  let sameOriginReferer=false;
+  if(referer) {
+    try { sameOriginReferer=new URL(referer).origin===url.origin; }
+    catch { sameOriginReferer=false; }
+  }
+  const badOrigin=!!origin && origin!==url.origin;
+  const badFetchSite=!!fetchSite && fetchSite!=='same-origin';
+  const badReferer=!!referer && !sameOriginReferer;
+  const noSameOriginProof=!origin && fetchSite!=='same-origin' && !sameOriginReferer;
+  if(badOrigin || badFetchSite || badReferer || noSameOriginProof)
     return json({ok:false,error:'Origin not permitted'},403);
   if(!(request.headers.get('content-type')||'').toLowerCase().startsWith('application/x-www-form-urlencoded'))
     return json({ok:false,error:'Invalid enrollment form'},415);

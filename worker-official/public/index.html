@@ -1354,19 +1354,44 @@ const run=(fn,...a)=>new Promise((ok,no)=>{
  pumpRunQueue_();
 });
 const esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
-async function checkBackendVersion_(){
- try{
-  const h=await run('systemHealth');
-  const expected='1.0.48';
-  if(!h||String(h.version)!==expected){
-   clientError_('Frontend/backend version mismatch. Frontend: '+expected+' | Server: '+((h&&h.version)||'unknown')+'. Replace both current Code.gs and HRMIS.html, then redeploy a NEW version.');
-  }else if(h.createdSheets&&h.createdSheets.length){
-   notify_('HRMIS automatically created the new database sheet(s): '+h.createdSheets.join(', ')+'.','success','Database upgraded',5200);
+
+async function checkBackendVersion_() {
+  try {
+    const h = await run('systemHealth');
+    const expected = '1.0.48';
+
+    const serverVersion = String(
+      (h && (h.version || h.build)) || 'unknown'
+    );
+
+    const compatible =
+      serverVersion === expected ||
+      serverVersion.startsWith(expected + '-');
+
+    if (!h || h.ok === false || !compatible) {
+      clientError_(
+        'Frontend/backend compatibility check failed. ' +
+        'Frontend: ' + expected +
+        ' | Server: ' + serverVersion
+      );
+      return;
+    }
+
+    if (h.createdSheets && h.createdSheets.length) {
+      notify_(
+        'HRMIS automatically created the new database sheet(s): ' +
+        h.createdSheets.join(', ') + '.',
+        'success',
+        'Database upgraded',
+        5200
+      );
+    }
+
+  } catch (e) {
+    clientError_('Backend check failed: ' + e.message);
   }
- }catch(e){
-  clientError_('Backend check failed: '+e.message);
- }
 }
+
 
 
 let phOffset_=0,phTimer_=null,phSyncTimer_=null;

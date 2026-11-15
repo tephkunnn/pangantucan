@@ -622,13 +622,23 @@ function firebaseProbePage_(env) {
   <label>Firebase password<input name="password" type="password" autocomplete="current-password" required></label>
   <div class="cf-turnstile" data-sitekey="${formKey}" data-action="login" data-appearance="always"></div>
   <button id="submit" type="submit">Verify Firebase identity</button>
-  </form><p id="status" aria-live="polite"></p><small>No HRMIS session will be issued. Never send passwords or tokens through chat.</small>
+  </form>
+  <button id="send-email" type="button" hidden disabled>Send Firebase verification email</button>
+  <p id="status" aria-live="polite"></p>
+  <small>Verification email is sent only to your signed-in Firebase Admin account. No HRMIS session will be issued. Never send passwords or tokens through chat.</small>
   <p><a href="/">Return to OFFICIAL pre-launch</a></p>
   <script>
   const API_KEY=${JSON.stringify(key)};
   const form=document.getElementById('frm'),status=document.getElementById('status'),button=document.getElementById('submit');
+  const emailButton=document.getElementById('send-email');
+  // Temporarily hold an approved ID token in browser memory only, never in storage or URLs.
+  let approvedEmailToken=null,approvedTokenExpiresAt=0;
+  function clearApprovedEmailToken(){
+    approvedEmailToken=null;approvedTokenExpiresAt=0;
+    emailButton.hidden=true;emailButton.disabled=true;
+  }
   form.addEventListener('submit',async function(event){
-    event.preventDefault();button.disabled=true;status.textContent='Checking securely…';
+    event.preventDefault();clearApprovedEmailToken();button.disabled=true;status.textContent='Checking securely…';
     const email=form.elements.email.value,password=form.elements.password.value;
     form.elements.password.value='';
     const captcha=form.querySelector('[name="cf-turnstile-response"]')?.value||'';
@@ -644,11 +654,39 @@ function firebaseProbePage_(env) {
         method:'POST',headers:{'content-type':'application/json'},credentials:'same-origin',cache:'no-store',
         body:JSON.stringify({idToken:loginResult.idToken,turnstileToken:captcha})});
       const result=await check.json();
-      status.textContent=result.ok
-        ? 'Identity verified. Email verified: '+(result.emailVerified?'YES':'NO')+'. No HRMIS access granted.'
-        : 'Verification not approved. '+(result.error||'Please check the configuration.');
+      if(result.ok===true && result.identityVerified===true && result.adminRoleVerified===false && result.hrmisAccessGranted===false){
+        status.textContent='Identity verified. Email verified: '+(result.emailVerified?'YES':'NO')+'. No HRMIS access granted.';
+        // The Worker has verified this very token's signature, project and allowlisted UID.
+        // Only expose a one-time email action for that verified, freshly signed-in identity.
+        if(result.emailVerified===false && result.recentSignIn===true){
+          approvedEmailToken=loginResult.idToken;
+          approvedTokenExpiresAt=Date.now()+120000;
+          emailButton.hidden=false;emailButton.disabled=false;
+        }
+      } else {
+        status.textContent='Verification not approved. '+(result.error||'Please check the configuration.');
+      }
     }catch(e){status.textContent='Check unsuccessful. '+(e instanceof Error?e.message:'Please retry.');}
     finally{if(window.turnstile)window.turnstile.reset();button.disabled=false;}
+  });
+  emailButton.addEventListener('click',async function(){
+    const idToken=approvedEmailToken;
+    const stillValid=!!idToken && Date.now()<=approvedTokenExpiresAt;
+    // One click consumes the temporary token, even if Firebase declines the request.
+    clearApprovedEmailToken();
+    if(!stillValid){status.textContent='Verification expired. Complete the identity check again.';return;}
+    status.textContent='Requesting a Firebase verification email…';
+    try{
+      // Firebase sends only to the email attached to this authenticated ID token.
+      // The Worker never receives this email request and no HRMIS permissions change.
+      const response=await fetch('https://identitytoolkit.googleapis.com/v1/accounts:sendOobCode?key='+encodeURIComponent(API_KEY),{
+        method:'POST',headers:{'content-type':'application/json'},
+        body:JSON.stringify({requestType:'VERIFY_EMAIL',idToken}),cache:'no-store'});
+      if(!response.ok)throw Error('Firebase did not accept the verification email request.');
+      status.textContent='Firebase accepted the email request. Check your Admin inbox and spam folder, open the verification link, then sign in again to recheck your email status. HRMIS remains closed.';
+    }catch{
+      status.textContent='Verification email could not be requested. Please sign in and verify identity again, or review Firebase email sending limits. HRMIS remains closed.';
+    }
   });
   </script></main></body></html>`;
   return new Response(html,{status:200,headers:{'content-type':'text/html; charset=utf-8','cache-control':'no-store',

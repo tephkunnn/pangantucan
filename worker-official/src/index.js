@@ -542,33 +542,56 @@ async function adminEnroll_(request,env,url){
     return json({ok:false,error:'Invalid enrollment form'},415);
   if(Number(request.headers.get('content-length')||0)>6000) return json({ok:false,error:'Form too large'},413);
   const ip=String(request.headers.get('cf-connecting-ip')||'unknown').slice(0,100);
+  // Diagnostic stage markers only: no request body, passwords, tokens or IPs are logged.
+  let enrollmentStage = 'ip-rate-limit';
   try{
     const limited=await env.AUTH_IP_LIMITER.limit({key:'official-admin-first-enroll:'+ip});
     if(!limited.success)return adminEnrollPage_(env,'Too many attempts','Please contact the authorized administrator.',429);
+    enrollmentStage = 'read-form-body';
     const raw=await readLimited(request.body,6000);
     if(!raw)return adminEnrollPage_(env,'Enrollment refused','Invalid enrollment request.',400);
+    enrollmentStage = 'parse-form-body';
     const form=new URLSearchParams(decodeUtf8(raw));
     const keys=[...form.keys()];
     if(keys.some(x=>!['ticket','password','confirm','cf-turnstile-response'].includes(x)))
       return adminEnrollPage_(env,'Enrollment refused','Unexpected form fields.',400);
+    enrollmentStage = 'turnstile-siteverify';
     const challenge=await siteVerify(form.get('cf-turnstile-response'),env.TURNSTILE_FORM_SECRET,'register',request);
     if(!challenge.ok)return adminEnrollPage_(env,'Verification failed','Please reload and complete human verification again.',403);
+    enrollmentStage = 'verify-admin-ticket';
     const email=await verifyOfficialAdminTicket_(form.get('ticket'),env);
     if(!email)return adminEnrollPage_(env,'Enrollment refused','Invalid or expired authorization ticket.',403);
+    enrollmentStage = 'account-hash';
     const digest=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(email));
     const accountBucket='first-enroll:'+encodeB64Url(digest);
+    enrollmentStage = 'account-rate-limit';
     const userLimited=await env.AUTH_ACCOUNT_LIMITER.limit({key:accountBucket});
     if(!userLimited.success)return adminEnrollPage_(env,'Too many attempts','Please contact the authorized administrator.',429);
+    enrollmentStage = 'password-policy';
     const pw=form.get('password'),confirm=form.get('confirm');
     if(typeof pw!=='string' || pw!==confirm || pw.length<12 || pw.length>256)
       return adminEnrollPage_(env,'Enrollment refused','Passwords must match and contain at least 12 characters.',400);
+    enrollmentStage = 'password-kdf-or-d1-write';
     const outcome=await enrollOfficialAdminCredentialOnce(env,email,pw);
+    enrollmentStage = 'render-result';
     if(!outcome.created)return adminEnrollPage_(env,'Credential already enrolled',
       'An OFFICIAL Admin credential already exists. No password was changed. Do not try to enroll again.',409);
     return adminEnrollPage_(env,'OFFICIAL Admin credential enrolled',
       'The password verifier was stored in D1. No session was issued, and the portal remains locked. Disable HRMIS_ADMIN_ENROLLMENT_ENABLED now.',201);
-  }catch{return adminEnrollPage_(env,'Enrollment unavailable',
-    'The OFFICIAL enrollment could not finish. No portal access was granted.',503);}
+  }catch(error){
+    // Security-safe diagnostics: record ONLY a fixed stage label and a bounded
+    // standard error type. Never log error.message, stack, form, tickets or secrets.
+    const allowedTypes = new Set(['Error','TypeError','RangeError','OperationError',
+      'DataError','NotSupportedError','QuotaExceededError','TimeoutError','AbortError']);
+    const reportedType = String(error?.name || 'OtherError');
+    console.error('[OFFICIAL_ADMIN_ENROLL_DIAGNOSTIC]', {
+      stage: enrollmentStage,
+      errorType: allowedTypes.has(reportedType) ? reportedType : 'OtherError',
+      responseStatus: 503
+    });
+    return adminEnrollPage_(env,'Enrollment unavailable',
+      'The OFFICIAL enrollment could not finish. No portal access was granted.',503);
+  }
 }
 // --- End temporary Admin enrollment ---
 

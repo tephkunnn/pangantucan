@@ -1,3 +1,4 @@
+import { officialFirebaseConfigReady, verifyOfficialFirebaseAdminIdentity } from './firebase-identity.js';
 import { officialSessionSchemaReady } from './auth-sessions.js';
 import { officialCredentialSchemaReady, officialNativeKdfKnownAnswer, enrollOfficialAdminCredentialOnce } from './auth-credentials.js';
 // 2027 CBMS Pangantucan HRMIS — OFFICIAL CANDIDATE GATEWAY, LOCKED BY DEFAULT.
@@ -593,6 +594,106 @@ async function adminEnroll_(request,env,url){
       'The OFFICIAL enrollment could not finish. No portal access was granted.',503);
   }
 }
+// OFFICIAL FIREBASE IDENTITY HANDSHAKE — LOCKED-ONLY AND NON-PRIVILEGED.
+// Firebase passwords go directly from the browser to Firebase Authentication.
+// Worker verifies only Google's signed ID token, expected project and allowlisted UID.
+// Never issues a session, turns on RPC, or assigns HRMIS Admin role.
+const FIREBASE_PROBE_PAGE = '/__official-firebase-check';
+const FIREBASE_PROBE_API = '/__official-firebase-check/verify';
+function firebaseProbeEnabled_(env) {
+  return env.HRMIS_FIREBASE_IDENTITY_CHECK_ENABLED==='yes' &&
+    !portalEnabled(env) && officialFirebaseConfigReady(env);
+}
+function firebaseProbePage_(env) {
+  // Firebase Web API key is a public browser identifier, never a service-account key.
+  const key=String(env.HRMIS_FIREBASE_WEB_API_KEY||'');
+  if(!/^AIza[A-Za-z0-9_-]{30,80}$/.test(key))
+    return json({ok:false,error:'Firebase web API key is not configured'},503);
+  const formKey=safeHtml(env.TURNSTILE_FORM_SITE_KEY);
+  const html=`<!doctype html><html lang="en"><head><meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex,nofollow">
+  <title>Official Firebase identity check — HRMIS locked</title>
+  <style>body{background:#eef6f8;color:#183a44;font:16px/1.5 system-ui;margin:0;min-height:100vh;display:grid;place-items:center;padding:16px}main{width:min(500px,100%);box-sizing:border-box;background:white;padding:28px;border-radius:14px;border:1px solid #b8d4dc}input,button{box-sizing:border-box;width:100%;padding:12px;margin:8px 0 18px;font:inherit}button{background:#155b69;border:0;color:white;border-radius:7px;cursor:pointer}button:disabled{background:#7b999c}p{line-height:1.55}small{color:#566a70}label{display:block}a{color:#155b69}</style>
+  <script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer></script>
+  </head><body><main><h1>OFFICIAL Firebase identity check</h1>
+  <p><strong>DEVELOPMENT ONLY.</strong> This only tests Firebase identity and the approved Admin UID. It cannot open the HRMIS portal or access records.</p>
+  <form id="frm"><label>Firebase Admin email<input name="email" type="email" autocomplete="username" maxlength="254" required></label>
+  <label>Firebase password<input name="password" type="password" autocomplete="current-password" required></label>
+  <div class="cf-turnstile" data-sitekey="${formKey}" data-action="login" data-appearance="always"></div>
+  <button id="submit" type="submit">Verify Firebase identity</button>
+  </form><p id="status" aria-live="polite"></p><small>No HRMIS session will be issued. Never send passwords or tokens through chat.</small>
+  <p><a href="/">Return to OFFICIAL pre-launch</a></p>
+  <script>
+  const API_KEY=${JSON.stringify(key)};
+  const form=document.getElementById('frm'),status=document.getElementById('status'),button=document.getElementById('submit');
+  form.addEventListener('submit',async function(event){
+    event.preventDefault();button.disabled=true;status.textContent='Checking securely…';
+    const email=form.elements.email.value,password=form.elements.password.value;
+    form.elements.password.value='';
+    const captcha=form.querySelector('[name="cf-turnstile-response"]')?.value||'';
+    if(!captcha){status.textContent='Complete the human verification first.';button.disabled=false;return;}
+    try{
+      const login=await fetch('https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key='+encodeURIComponent(API_KEY),{
+        method:'POST',headers:{'content-type':'application/json'},
+        body:JSON.stringify({email,password,returnSecureToken:true}),cache:'no-store'});
+      // Never persist idToken or refreshToken in sessionStorage, localStorage or cookies.
+      const loginResult=await login.json();
+      if(!login.ok||typeof loginResult.idToken!=='string')throw Error('Firebase did not accept the credentials.');
+      const check=await fetch('/__official-firebase-check/verify',{
+        method:'POST',headers:{'content-type':'application/json'},credentials:'same-origin',cache:'no-store',
+        body:JSON.stringify({idToken:loginResult.idToken,turnstileToken:captcha})});
+      const result=await check.json();
+      status.textContent=result.ok
+        ? 'Identity verified. Email verified: '+(result.emailVerified?'YES':'NO')+'. No HRMIS access granted.'
+        : 'Verification not approved. '+(result.error||'Please check the configuration.');
+    }catch(e){status.textContent='Check unsuccessful. '+(e instanceof Error?e.message:'Please retry.');}
+    finally{if(window.turnstile)window.turnstile.reset();button.disabled=false;}
+  });
+  </script></main></body></html>`;
+  return new Response(html,{status:200,headers:{'content-type':'text/html; charset=utf-8','cache-control':'no-store',
+    'x-content-type-options':'nosniff','x-frame-options':'DENY','referrer-policy':'same-origin',
+    'content-security-policy':"default-src 'none'; script-src 'unsafe-inline' https://challenges.cloudflare.com; frame-src https://challenges.cloudflare.com; connect-src 'self' https://identitytoolkit.googleapis.com https://challenges.cloudflare.com; style-src 'unsafe-inline'; img-src 'self' data: https://challenges.cloudflare.com; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"}});
+}
+async function firebaseProbe_(request,env,url) {
+  if(!firebaseProbeEnabled_(env))return json({ok:false,error:'Not found'},404);
+  if(url.pathname===FIREBASE_PROBE_PAGE)
+    return request.method==='GET'?firebaseProbePage_(env):json({ok:false,error:'Method not allowed'},405);
+  if(url.pathname!==FIREBASE_PROBE_API)return json({ok:false,error:'Not found'},404);
+  if(request.method!=='POST')return json({ok:false,error:'Method not allowed'},405);
+  if(request.headers.get('origin')!==url.origin ||
+     request.headers.get('sec-fetch-site')!=='same-origin')
+    return json({ok:false,error:'Origin not permitted'},403);
+  if(!(request.headers.get('content-type')||'').toLowerCase().startsWith('application/json'))
+    return json({ok:false,error:'Expected JSON'},415);
+  if(Number(request.headers.get('content-length')||0)>9000)return json({ok:false,error:'Request too large'},413);
+  if(!env.AUTH_IP_LIMITER)return json({ok:false,error:'Security limit unavailable'},503);
+  try {
+    const ip=String(request.headers.get('cf-connecting-ip')||'unknown').slice(0,100);
+    const limited=await env.AUTH_IP_LIMITER.limit({key:'firebase-identity-check:'+ip});
+    if(!limited.success)return json({ok:false,error:'Too many attempts'},429);
+    const bodyBytes=await readLimited(request.body,9000);
+    if(!bodyBytes)return json({ok:false,error:'Invalid request'},400);
+    const body=JSON.parse(decodeUtf8(bodyBytes));
+    if(!body || Object.keys(body).some(k=>!['idToken','turnstileToken'].includes(k)))
+      return json({ok:false,error:'Invalid request'},400);
+    if(typeof body.idToken!=='string'||typeof body.turnstileToken!=='string')
+      return json({ok:false,error:'Invalid request'},400);
+    const captcha=await siteVerify(body.turnstileToken,env.TURNSTILE_FORM_SECRET,'login',request);
+    if(!captcha.ok)return json({ok:false,error:'Human verification rejected'},403);
+    const identity=await verifyOfficialFirebaseAdminIdentity(body.idToken,env);
+    if(!identity.ok)return json({ok:false,error:'Firebase identity not approved'},403);
+    // Identity check only. No D1 session, GAS RPC, or HRMIS Admin role grant.
+    return json({ok:true,identityVerified:true,emailVerified:identity.emailVerified,
+      recentSignIn:identity.recentlySignedIn,adminRoleVerified:false,hrmisAccessGranted:false});
+  }catch(error){
+    // Never log raw error data; it could include auth material in third-party errors.
+    console.warn('[FIREBASE_IDENTITY_CHECK]',{status:'unavailable'});
+    return json({ok:false,error:'Firebase identity check temporarily unavailable'},503);
+  }
+}
+// END LOCKED FIREBASE IDENTITY HANDSHAKE.
+
 // --- End temporary Admin enrollment ---
 
 // --- End Turnstile double protection ---
@@ -626,6 +727,8 @@ export default {
     // Allowed only after a successful entrance verification; public applicant routes remain blocked.
     if (url.pathname==='/api/bridge-check') return lockedBridgeCheck(request,env);
     if (url.pathname===ADMIN_ENROLL_PATH) return adminEnroll_(request,env,url);
+    if (url.pathname===FIREBASE_PROBE_PAGE || url.pathname===FIREBASE_PROBE_API)
+      return firebaseProbe_(request,env,url);
     // The real index.html and ALL /api/rpc calls remain blocked in locked mode.
     return prelaunch(request,env,url);
   }

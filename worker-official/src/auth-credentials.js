@@ -67,12 +67,53 @@ function equal32_(a, b) {
   for (let i = 0; i < KDF_BYTES; i++) difference |= a[i] ^ b[i];
   return difference === 0;
 }
+// Workerd currently rejects PBKDF2 calls above 100,000 iterations.
+// D1 has a CHECK constraint requiring iterations >= 600,000. This deployment
+// has ZERO preexisting D1 credentials: the algorithm stored below therefore
+// represents SIX domain-separated, SEQUENTIAL 100k PBKDF2-HMAC-SHA256 stages
+// (600k combined derivation iterations), NOT one RFC 8018 PBKDF2 invocation.
+// The construction is peppered and deterministic; do not silently change it
+// after any real credentials have been created, or passwords will stop working.
+// Review independently before handling unrestricted public registration.
+const WORKER_PBKDF2_STAGE_ITERATIONS = 100_000;
+const WORKER_PBKDF2_STAGES = 6;
+if (KDF_ITERATIONS !== WORKER_PBKDF2_STAGE_ITERATIONS * WORKER_PBKDF2_STAGES)
+  throw new Error('OFFICIAL KDF work factor mismatch');
+
 async function derive_(password, pepper, salt, iterations) {
-  // Domain-separated peppered input. Passwords never transmitted to Google Sheets.
-  const material = encoder.encode('pangantucan-hrmis-pbkdf2-v1\u0000' + pepper + '\u0000' + password);
-  const key = await crypto.subtle.importKey('raw', material, {name:'PBKDF2'}, false, ['deriveBits']);
-  return new Uint8Array(await crypto.subtle.deriveBits(
-    {name:'PBKDF2', salt, hash:'SHA-256', iterations}, key, KDF_BYTES * 8));
+  if (iterations !== KDF_ITERATIONS || !(salt instanceof Uint8Array) || salt.length !== SALT_BYTES)
+    throw new Error('Invalid OFFICIAL credential derivation parameters');
+  // Password/pepper stays only inside the Worker. This is a chained KDF, not
+  // a standard single-call 600k PBKDF2 output. Distinct salt per stage.
+  let material = encoder.encode('pangantucan-hrmis-chained-pbkdf2-v2\u0000' + pepper + '\u0000' + password);
+  for (let stage = 0; stage < WORKER_PBKDF2_STAGES; stage++) {
+    const stageSalt = new Uint8Array(SALT_BYTES + 2);
+    stageSalt.set(salt);
+    stageSalt[SALT_BYTES] = stage;
+    stageSalt[SALT_BYTES + 1] = WORKER_PBKDF2_STAGES;
+    const key = await crypto.subtle.importKey('raw', material, {name:'PBKDF2'}, false, ['deriveBits']);
+    material = new Uint8Array(await crypto.subtle.deriveBits(
+      {name:'PBKDF2', salt:stageSalt, hash:'SHA-256', iterations:WORKER_PBKDF2_STAGE_ITERATIONS},
+      key, KDF_BYTES * 8));
+  }
+  return material;
+}
+
+// Locked-mode only: real work factor test using dummy inputs. No passwords,
+// hashes, account identifiers or secrets are read or returned.
+export async function officialApplicantKdfSelfTest(env) {
+  const pepperConfigured = typeof env?.HRMIS_AUTH_PEPPER === 'string' &&
+    env.HRMIS_AUTH_PEPPER.length >= 48;
+  const schemaReady = await officialCredentialSchemaReady(env);
+  let workFactorReady = false;
+  try {
+    const testSalt = new Uint8Array(SALT_BYTES);
+    testSalt.fill(0xA5);
+    const result = await derive_('dummy-public-workfactor-check',
+      'unrelated-dummy-pepper-not-a-real-secret-0123456789abcdef', testSalt, KDF_ITERATIONS);
+    workFactorReady = result.length === KDF_BYTES;
+  } catch { workFactorReady = false; }
+  return {pepperConfigured, schemaReady, workFactorReady};
 }
 
 /** Read only: verifies schema; doesn't read accounts or change any records. */

@@ -1,6 +1,6 @@
 import { officialFirebaseConfigReady, verifyOfficialFirebaseAdminIdentity } from './firebase-identity.js';
 import { officialSessionSchemaReady, createOfficialSession, getOfficialSession, revokeOfficialSession, revokeOfficialUserSessions } from './auth-sessions.js';
-import { officialCredentialSchemaReady, officialNativeKdfKnownAnswer, enrollOfficialAdminCredentialOnce, enrollOfficialCredential, verifyOfficialCredential, officialApplicantCredentialTag, validateOfficialApplicantPassword } from './auth-credentials.js';
+import { officialCredentialSchemaReady, officialNativeKdfKnownAnswer, enrollOfficialAdminCredentialOnce, enrollOfficialCredential, verifyOfficialCredential, officialApplicantCredentialTag, validateOfficialApplicantPassword, officialApplicantKdfSelfTest } from './auth-credentials.js';
 // 2027 CBMS Pangantucan HRMIS — OFFICIAL CANDIDATE GATEWAY, LOCKED BY DEFAULT.
 // SECURITY NOTE: This is not approved for public applicant traffic. Do not set
 // HRMIS_PORTAL_ENABLED=yes until production GAS authentication, database isolation,
@@ -1517,7 +1517,7 @@ export default {
     if(request.method!=='GET') return json({ok:false,error:'Method not allowed'},405);
     return json({ok:true,environment:'official',portalEnabled:portalEnabled(env),
       turnstileConfigured:turnstileReady(env),formTestEnabled:env.HRMIS_TURNSTILE_FORM_TEST_ENABLED==='yes',
-      backendConfigured:backendReady(env),build:'2026-11-14-official-locked-turnstile-5'});
+      backendConfigured:backendReady(env),build:'2026-11-18-step54L-kdf-compat'});
   }
   // IMPORTANT: when the applicant portal is CLOSED, human verification can still
   // be tested on THIS SAME OFFICIAL Worker. No operational HRMIS routes are enabled.
@@ -1537,6 +1537,18 @@ export default {
     if(url.pathname.startsWith('/__turnstile-test/')&&env.HRMIS_TURNSTILE_FORM_TEST_ENABLED==='yes')
       return verifyDemoForm(request,env,url);
     // Allowed only after a successful entrance verification; public applicant routes remain blocked.
+    if (url.pathname==='/__applicant-kdf-selftest') {
+      if(request.method!=='GET')return json({ok:false,error:'Method not allowed'},405);
+      if(!env.AUTH_IP_LIMITER)return json({ok:false,error:'Diagnostic rate limiter unavailable'},503);
+      const ip=String(request.headers.get('cf-connecting-ip')||'unknown').slice(0,100);
+      try {
+        const quota=await env.AUTH_IP_LIMITER.limit({key:'locked-applicant-kdf:'+ip});
+        if(!quota.success)return json({ok:false,error:'Diagnostic rate limited'},429);
+        const check=await officialApplicantKdfSelfTest(env);
+        const ok=check.schemaReady && check.pepperConfigured && check.workFactorReady;
+        return json({ok,portalLocked:true,...check},ok?200:503);
+      } catch {return json({ok:false,error:'Diagnostic unavailable'},503);}
+    }
     if (url.pathname==='/api/bridge-check') return lockedBridgeCheck(request,env);
     if (url.pathname===ADMIN_ENROLL_PATH) return adminEnroll_(request,env,url);
     if (url.pathname===FIREBASE_PROBE_PAGE || url.pathname===FIREBASE_PROBE_API)

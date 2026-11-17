@@ -75,6 +75,33 @@ async function rateLimited(request,env,method,args) {
   }
   return null;
 }
+
+// STEP 55: only known UI paths serve the existing single-page frontend.
+// This is navigation, NOT an authorization mechanism: Admin/Applicant API checks stay in force.
+const HRMIS_AUTH_ROUTES_ = new Set([
+ '/auth/applicant','/auth/admin','/auth/applicant/register',
+ '/auth/applicant/verify','/auth/applicant/forgot-password'
+]);
+const HRMIS_USER_ROUTES_ = Object.freeze({
+ applicant:new Set(['','dashboard','profile','job-openings','create-application',
+   'applications','exams','trainings']),
+ admin:new Set(['','dashboard','applicants','exams','hired','employment',
+   'jobs','application-setup','personnel','trainings'])
+});
+function hrmisAppRoute_(pathname){
+ const path=String(pathname||'').replace(/\/+$/,'')||'/';
+ if(HRMIS_AUTH_ROUTES_.has(path))return {kind:'auth'};
+ const parts=path.split('/').filter(Boolean);
+ if(parts.length>=1 && parts.length<=2 && HRMIS_USER_ROUTES_[parts[0]] &&
+    HRMIS_USER_ROUTES_[parts[0]].has(parts[1]||''))return {kind:parts[0]};
+ return null;
+}
+function hrmisSafeNext_(value){
+ const next=String(value||'');
+ if(next==='/'||next==='/index.html')return '/';
+ return next.startsWith('/')&&hrmisAppRoute_(next)?next:'/';
+}
+
 function addHeaders(response) {
   const headers=new Headers(response.headers);
   headers.set('cache-control','no-store');
@@ -133,11 +160,14 @@ function turnstileReady(env) {
 function safeHtml(value) {
   return String(value).replace(/[&<>"']/g, c => ({'&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;'}[c]));
 }
-function entryPage(env) {
+function entryPage(env, nextPath="/") {
+  const gateDescription=portalEnabled(env)?"official HRMIS website":"official pre-launch page. Applicant registration and login remain closed";
+  const buttonDescription=portalEnabled(env)?"Continue to HRMIS website":"Continue to pre-launch website";
   const key = safeHtml(env.TURNSTILE_ENTRY_SITE_KEY);
   const html = `<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Human verification | 2027 CBMS Pangantucan HRMIS</title>
+<link rel="icon" type="image/png" href="/pangantucan-icon.png">
 <style>body{background:#edf6f7;color:#163e49;min-height:100vh;margin:0;display:grid;place-items:center;font:16px system-ui}
 main{background:white;padding:clamp(18px,5vw,38px);border:1px solid #c7e0e3;max-width:450px;width:calc(100% - 48px);border-radius:16px;box-shadow:0 12px 42px #15394c14}
 h1{font-size:23px;margin:0 0 10px}p{line-height:1.5;color:#455c66}button{background:#176475;color:white;border:0;border-radius:8px;padding:13px 24px;font-size:16px;cursor:pointer;width:100%;margin-top:20px}
@@ -183,11 +213,12 @@ function cbmsEntrySubmit(event){
 </script>
 <script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer></script></head>
 <body><main><h1>2027 CBMS Pangantucan HRMIS</h1>
-<p>For security, complete human verification before viewing the official pre-launch page. Applicant login and registration are currently closed.</p>
+<p>For security, complete human verification before viewing the ${gateDescription}.</p>
 <form method="POST" action="/__gate/verify" onsubmit="return cbmsEntrySubmit(event)">
+<input type="hidden" name="next" value="${safeHtml(hrmisSafeNext_(nextPath))}">
 <div class="cf-turnstile" data-sitekey="${key}" data-action="entry" data-appearance="always" data-theme="auto" data-callback="cbmsEntrySuccess" data-expired-callback="cbmsEntryExpired" data-timeout-callback="cbmsEntryExpired" data-error-callback="cbmsEntryError"></div>
 <p id="cbms-entry-status" role="status" aria-live="polite">Complete the Cloudflare verification to continue.</p>
-<button id="cbms-entry-submit" type="submit" disabled>Continue to pre-launch website</button></form>
+<button id="cbms-entry-submit" type="submit" disabled>${buttonDescription}</button></form>
 <small>If the verification does not appear, enable JavaScript, check your connection, or contact the HRMIS support team.</small>
 </main></body></html>`;
   return new Response(html, {status:200,headers:{'content-type':'text/html; charset=utf-8','cache-control':'no-store','x-content-type-options':'nosniff','referrer-policy':'same-origin','x-frame-options':'DENY'}});
@@ -328,13 +359,13 @@ async function onGateVerify(request,env) {
   const message=until+'.'+crypto.randomUUID();
   const mac=await sign(message,env.TURNSTILE_COOKIE_SECRET);
   return new Response(null,{status:303,headers:{
-    'location':'/','cache-control':'no-store',
+    'location':hrmisSafeNext_(params.get('next')),'cache-control':'no-store',
     'set-cookie':ENTRY_COOKIE_NAME+'='+message+'.'+mac+'; Path=/; Max-Age='+ENTRY_COOKIE_SECONDS+'; Secure; HttpOnly; SameSite=Lax'
   }});
 }
 function entryRequired(request,env) {
   const url=new URL(request.url);
-  if(request.method==='GET' && !url.pathname.startsWith('/api/')) return entryPage(env);
+  if(request.method==='GET' && !url.pathname.startsWith('/api/')) return entryPage(env,url.pathname);
   return json({ok:false,error:'Human verification required. Reload the website.'},403);
 }
 
@@ -1512,8 +1543,12 @@ function randomPlaceholder_(){
 
 export default {
  async fetch(request,env) {
-  const url=new URL(request.url);
-  if (url.pathname==='/api/health') {
+   const url=new URL(request.url);
+   // Browser tab icons remain available while portal is locked.
+   if((url.pathname==='/pangantucan-icon.png'||url.pathname==='/favicon.ico') &&
+      (request.method==='GET'||request.method==='HEAD'))
+     return addHeaders(await env.ASSETS.fetch(request));
+   if (url.pathname==='/api/health') {
     if(request.method!=='GET') return json({ok:false,error:'Method not allowed'},405);
     return json({ok:true,environment:'official',portalEnabled:portalEnabled(env),
       turnstileConfigured:turnstileReady(env),formTestEnabled:env.HRMIS_TURNSTILE_FORM_TEST_ENABLED==='yes',
@@ -1575,8 +1610,26 @@ export default {
     if(request.method!=='GET') return json({ok:false,error:'Method not allowed'},405);
     return json({ok:true,formSiteKey:env.TURNSTILE_FORM_SITE_KEY});
   }
-  if (url.pathname !== '/api/rpc') {
-    if (url.pathname.startsWith('/api/')) return json({ok:false,error:'Not found'},404);
+   if (url.pathname !== '/api/rpc') {
+     const uiRoute=hrmisAppRoute_(url.pathname);
+     if(uiRoute && (request.method==='GET'||request.method==='HEAD')){
+       // An address is not an identity: confirm active cookie session before protected shell.
+       if(uiRoute.kind==='admin'){
+         let principal=null;
+         try{principal=await adminOpIdentity_(request,env);}catch{return json({ok:false,error:'Admin authorization temporarily unavailable'},503);}
+         if(!principal)return Response.redirect(url.origin+'/auth/admin',302);
+       }else if(uiRoute.kind==='applicant'){
+         let valid=false;
+         try{
+           const principal=await applicantPrincipal_(request,env);
+           if(principal){const status=await applicantStatus_(principal.email,env);valid=!!(status&&status.tag===principal.tag);}
+         }catch{return json({ok:false,error:'Applicant authorization temporarily unavailable'},503);}
+         if(!valid)return Response.redirect(url.origin+'/auth/applicant',302);
+       }
+       const shell=new URL('/index.html',url);
+       return addHeaders(await env.ASSETS.fetch(new Request(shell,{method:request.method})));
+     }
+     if (url.pathname.startsWith('/api/')) return json({ok:false,error:'Not found'},404);
     if (request.method!=='GET' && request.method!=='HEAD') return json({ok:false,error:'Method not allowed'},405);
     return addHeaders(await env.ASSETS.fetch(request));
   }

@@ -1320,7 +1320,7 @@ async function executeRun_(fn,args,attempt){
       response=await fetch('/api/rpc',{
         method:'POST',credentials:'same-origin',cache:'no-store',
         headers:{'content-type':'application/json','accept':'application/json'},
-        body:JSON.stringify({fn:fn,args:args,...(args[0]===HRMIS_ADMIN_OP_MARKER_?{admin:true}:{}),...(captcha?{turnstileToken:captcha.value}:{})}),
+        body:JSON.stringify({fn:fn,args:args,...(args[0]===HRMIS_ADMIN_OP_MARKER_?{admin:true}:{}),...(args[0]===HRMIS_APPLICANT_MARKER_?{applicant:true}:{}),...(captcha?{turnstileToken:captcha.value}:{})}),
         signal:controller.signal
       });
     }finally{clearTimeout(timer);}
@@ -1535,6 +1535,7 @@ async function restorePortalSession_(p){
 function scr(n){['login','privacy','reg','ver','fp','fp2'].forEach(x=>$('s_'+x).classList.toggle('hide',x!==n));$('lbox').classList.toggle('wide',n==='privacy');['err','perr','rerr','verr','ferr','f2err'].forEach(i=>$(i).textContent='');reAnim_($('s_'+n),'panel-enter');hrmisShowCaptchaForScreen_(n).catch(e=>clientError_('Human verification: '+e.message));}
 // STEP 52: OFFICIAL Firebase -> D1 Admin authentication (no token in web storage).
 const HRMIS_ADMIN_OP_MARKER_='__firebase_d1_admin__'; // UI-only marker, NEVER a credential.
+const HRMIS_APPLICANT_MARKER_='__d1_applicant__'; // UI-only marker; D1 HttpOnly cookie is authoritative.
 async function adminOpCall_(action,payload){
   const init={cache:'no-store',credentials:'same-origin',headers:{'accept':'application/json'}};
   if(payload!==undefined){
@@ -1574,6 +1575,7 @@ async function submitLogin(){
   if(btn){btn.disabled=true;btn.textContent='Signing in…';}
   const r=portal==='admin'?await adminOpLogin_(email,password):await run('login',email,password,portal);
   token=r.token;me=r.user;
+  $('pw').value='';
   clearTok();
   saveTok(token,portal);
   start();
@@ -1588,7 +1590,7 @@ async function submitLogin(){
   if(btn){btn.disabled=false;btn.textContent='Log in';}
  }
 }
-let regEmail='';
+let regEmail='',regPassword_='';
 async function openPrivacy(){
  scr('privacy');
  try{const r=await run('getPublic');$('pTitle').textContent=r.title;$('pText').textContent=r.text;}catch(e){$('perr').textContent=e.message;}
@@ -1606,13 +1608,20 @@ async function doReg(){
  $('rbtn').disabled=true;$('rerr').textContent='Sending code to your email…';
  try{
   regEmail=g('rem');
-  await run('startRegistration',{first:g('rfn').toUpperCase(),middle:g('rmn').toUpperCase(),last:g('rln').toUpperCase(),email:regEmail,password:$('rpw').value});
+  const chosenPassword=$('rpw').value;
+  await run('startRegistration',{first:g('rfn').toUpperCase(),middle:g('rmn').toUpperCase(),last:g('rln').toUpperCase(),email:regEmail,password:chosenPassword});
+  regPassword_=chosenPassword;
+  $('rpw').value='';$('rpw2').value='';
   $('vmsg').textContent='We sent a 6-digit code to '+regEmail+'. It expires in 60 minutes. Check your spam folder too.';scr('ver');
  }catch(e){$('rerr').textContent=e.message;}
  $('rbtn').disabled=false;
 }
 async function doVerify(){
- try{await run('verifyRegistration',regEmail,$('vcode').value.trim(),regPhotoData);alert('Account created. You can log in now.');regPhotoData='';scr('login');setPortal('applicant');$('email').value=regEmail;$('pw').value='';}
+ try{
+  if(!regPassword_)throw new Error('Registration page was refreshed. Restart registration to securely confirm your password.');
+  await run('verifyRegistration',regEmail,$('vcode').value.trim(),regPhotoData,regPassword_);
+  regPassword_='';regPhotoData='';
+  alert('Account created. You can log in now.');scr('login');setPortal('applicant');$('email').value=regEmail;$('pw').value='';}
  catch(e){$('verr').textContent=e.message;}
 }
 let fpEmail='';
@@ -1623,7 +1632,7 @@ async function fpSend(){
 }
 async function fpDone(){
  if($('fpw').value!==$('fpw2').value){$('f2err').textContent='Passwords do not match.';return;}
- try{await run('forgotFinish',fpEmail,$('fcode').value.trim(),$('fpw').value);alert('Password changed. You can log in now.');scr('login');$('email').value=fpEmail;$('pw').value='';}
+ try{await run('forgotFinish',fpEmail,$('fcode').value.trim(),$('fpw').value);$('fpw').value='';$('fpw2').value='';alert('Password changed. You can log in now.');scr('login');$('email').value=fpEmail;$('pw').value='';}
  catch(e){$('f2err').textContent=e.message;}
 }
 async function resend(){try{await run('resendCode',regEmail);$('verr').textContent='A new code was sent.';}catch(e){$('verr').textContent=e.message;}}
@@ -3469,7 +3478,12 @@ async function mark(t,i,n,s){await run('markAttendance',token,t,i,n,s);loadAtt()
   scr('login');setPortal('applicant');return;
  }
  try{
-  const u=p==='admin'?(await adminOpCall_('me')).user:await run('whoami',t);
+  const u=p==='admin'?(await adminOpCall_('me')).user:
+    t===HRMIS_APPLICANT_MARKER_?(await (async()=>{
+      const r=await fetch('/api/applicant-auth/me',{credentials:'same-origin',cache:'no-store'});
+      const d=await r.json();if(!r.ok||d.ok!==true)throw new Error('Applicant session expired');
+      return d;
+    })()).user:await run('whoami',t);
    const expected=p==='admin'?'Admin':'Applicant';
   if(!u||u.role!==expected)throw new Error('Saved session role does not match the active portal.');
   token=t;me=u;portal=p;

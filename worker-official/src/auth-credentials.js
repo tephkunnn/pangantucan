@@ -10,7 +10,7 @@
  */
 
 const KDF_VERSION = 'pbkdf2-sha256-v1';
-const APPLICANT_ALGORITHM_PREFIX = KDF_VERSION + ':';
+// Keep the SQL CHECK-constrained algorithm column exact; store reset/version binding separately.
 const BACKEND_TAG_PATTERN = /^[A-Za-z0-9_-]{43}$/;
 const KDF_ITERATIONS = 600_000;
 const KDF_BYTES = 32;
@@ -81,7 +81,7 @@ export async function officialCredentialSchemaReady(env) {
     const list = await db.prepare('PRAGMA table_info(auth_credentials)').all();
     if (!list?.success || !Array.isArray(list.results)) return false;
     const fields = new Map(list.results.map(r => [r.name, r]));
-    return ['subject','algorithm','iterations','salt_b64url','verifier_b64url','created_at','updated_at','disabled_at']
+    return ['subject','algorithm','backend_tag','iterations','salt_b64url','verifier_b64url','created_at','updated_at','disabled_at']
       .every(key => fields.has(key)) && Number(fields.get('subject')?.pk) === 1;
   } catch { return false; }
 }
@@ -102,13 +102,13 @@ export async function enrollOfficialCredential(env, verifiedEmail, plaintextPass
   const verifier = await derive_(password, pepper, salt, KDF_ITERATIONS);
   const now = Math.floor(Date.now()/1000);
   const result = await authDb_(env).prepare(`
-    INSERT INTO auth_credentials (subject, algorithm, iterations, salt_b64url, verifier_b64url, created_at, updated_at, disabled_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, NULL)
+    INSERT INTO auth_credentials (subject, algorithm, backend_tag, iterations, salt_b64url, verifier_b64url, created_at, updated_at, disabled_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)
     ON CONFLICT(subject) DO UPDATE SET algorithm=excluded.algorithm,
-      iterations=excluded.iterations, salt_b64url=excluded.salt_b64url,
+      backend_tag=excluded.backend_tag, iterations=excluded.iterations, salt_b64url=excluded.salt_b64url,
       verifier_b64url=excluded.verifier_b64url, updated_at=excluded.updated_at,
       disabled_at=NULL
-  `).bind(email, APPLICANT_ALGORITHM_PREFIX + backendTag, KDF_ITERATIONS, b64url_(salt), b64url_(verifier), now, now).run();
+  `).bind(email, KDF_VERSION, backendTag, KDF_ITERATIONS, b64url_(salt), b64url_(verifier), now, now).run();
   if (!result?.success) throw new Error('Could not store OFFICIAL credential verifier');
   return { stored: true };  // no secret/hash/password in return
 }
@@ -125,12 +125,12 @@ export async function verifyOfficialCredential(env, suppliedEmail, plaintextPass
   const db = authDb_(env);
   const pepper = pepper_(env);
   const row = await db.prepare(
-    'SELECT algorithm, iterations, salt_b64url, verifier_b64url, disabled_at FROM auth_credentials WHERE subject = ? LIMIT 1'
+    'SELECT algorithm, backend_tag, iterations, salt_b64url, verifier_b64url, disabled_at FROM auth_credentials WHERE subject = ? LIMIT 1'
   ).bind(email).first();
   // Perform a real dummy KDF for unknown/disabled accounts to reduce timing leaks.
   const valid = row && typeof expectedBackendTag === 'string' &&
     BACKEND_TAG_PATTERN.test(expectedBackendTag) &&
-    row.algorithm === APPLICANT_ALGORITHM_PREFIX + expectedBackendTag &&
+    row.algorithm === KDF_VERSION && row.backend_tag === expectedBackendTag &&
     Number(row.iterations) === KDF_ITERATIONS &&
     row.disabled_at == null;
   const salt = valid ? decode64_(row.salt_b64url, SALT_BYTES) : null;
@@ -180,12 +180,11 @@ export async function enrollOfficialAdminCredentialOnce(env, verifiedAdminEmail,
 export async function officialApplicantCredentialTag(env, verifiedEmail) {
   const email=subject_(verifiedEmail);
   const row=await authDb_(env).prepare(
-    'SELECT algorithm, disabled_at FROM auth_credentials WHERE subject = ? LIMIT 1'
+    'SELECT algorithm, backend_tag, disabled_at FROM auth_credentials WHERE subject = ? LIMIT 1'
   ).bind(email).first();
-  if(!row || row.disabled_at != null || typeof row.algorithm !== 'string' ||
-     !row.algorithm.startsWith(APPLICANT_ALGORITHM_PREFIX)) return null;
-  const tag=row.algorithm.slice(APPLICANT_ALGORITHM_PREFIX.length);
-  return BACKEND_TAG_PATTERN.test(tag) ? tag : null;
+  if(!row || row.disabled_at != null || row.algorithm !== KDF_VERSION ||
+     typeof row.backend_tag !== 'string') return null;
+  return BACKEND_TAG_PATTERN.test(row.backend_tag) ? row.backend_tag : null;
 }
 
 /** Validate input without sending password to GAS or returning its value. */

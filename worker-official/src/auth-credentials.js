@@ -2,7 +2,7 @@
  * 2027 CBMS Pangantucan HRMIS — OFFICIAL DEVELOPMENT
  * INTERNAL password verifier storage (PBKDF2-HMAC-SHA256 via native Web Crypto).
  *
- * NOT CONNECTED TO PUBLIC LOGIN OR REGISTRATION.
+ * STEP 53 Applicant integration: credential enrollment only after backend email verification.
  * The Worker must NEVER call enrollOfficialCredential until user identity and
  * enrollment authorization have been independently verified by the OFFICIAL backend.
  * The signing/bridge secret and this password pepper MUST be different secrets.
@@ -10,6 +10,8 @@
  */
 
 const KDF_VERSION = 'pbkdf2-sha256-v1';
+const APPLICANT_ALGORITHM_PREFIX = KDF_VERSION + ':';
+const BACKEND_TAG_PATTERN = /^[A-Za-z0-9_-]{43}$/;
 const KDF_ITERATIONS = 600_000;
 const KDF_BYTES = 32;
 const SALT_BYTES = 24;
@@ -90,7 +92,9 @@ export async function officialCredentialSchemaReady(env) {
  * Replaces the verifier for an existing identity after verified reset/migration;
  * revoke that user's existing sessions in the SAME trusted workflow.
  */
-export async function enrollOfficialCredential(env, verifiedEmail, plaintextPassword) {
+export async function enrollOfficialCredential(env, verifiedEmail, plaintextPassword, backendTag) {
+  if (typeof backendTag !== 'string' || !BACKEND_TAG_PATTERN.test(backendTag))
+    throw new Error('Applicant backend credential binding unavailable');
   const email = subject_(verifiedEmail);
   const password = password_(plaintextPassword);
   const pepper = pepper_(env);
@@ -104,7 +108,7 @@ export async function enrollOfficialCredential(env, verifiedEmail, plaintextPass
       iterations=excluded.iterations, salt_b64url=excluded.salt_b64url,
       verifier_b64url=excluded.verifier_b64url, updated_at=excluded.updated_at,
       disabled_at=NULL
-  `).bind(email, KDF_VERSION, KDF_ITERATIONS, b64url_(salt), b64url_(verifier), now, now).run();
+  `).bind(email, APPLICANT_ALGORITHM_PREFIX + backendTag, KDF_ITERATIONS, b64url_(salt), b64url_(verifier), now, now).run();
   if (!result?.success) throw new Error('Could not store OFFICIAL credential verifier');
   return { stored: true };  // no secret/hash/password in return
 }
@@ -114,7 +118,7 @@ export async function enrollOfficialCredential(env, verifiedEmail, plaintextPass
  * caller must still re-check user status/role with OFFICIAL Apps Script.
  * Does not create a session, cannot authorize a user on its own.
  */
-export async function verifyOfficialCredential(env, suppliedEmail, plaintextPassword) {
+export async function verifyOfficialCredential(env, suppliedEmail, plaintextPassword, expectedBackendTag) {
   let email;
   try { email = subject_(suppliedEmail); password_(plaintextPassword); }
   catch { return false; }
@@ -124,7 +128,10 @@ export async function verifyOfficialCredential(env, suppliedEmail, plaintextPass
     'SELECT algorithm, iterations, salt_b64url, verifier_b64url, disabled_at FROM auth_credentials WHERE subject = ? LIMIT 1'
   ).bind(email).first();
   // Perform a real dummy KDF for unknown/disabled accounts to reduce timing leaks.
-  const valid = row && row.algorithm === KDF_VERSION && Number(row.iterations) === KDF_ITERATIONS &&
+  const valid = row && typeof expectedBackendTag === 'string' &&
+    BACKEND_TAG_PATTERN.test(expectedBackendTag) &&
+    row.algorithm === APPLICANT_ALGORITHM_PREFIX + expectedBackendTag &&
+    Number(row.iterations) === KDF_ITERATIONS &&
     row.disabled_at == null;
   const salt = valid ? decode64_(row.salt_b64url, SALT_BYTES) : null;
   const expected = valid ? decode64_(row.verifier_b64url, KDF_BYTES) : null;
@@ -168,3 +175,18 @@ export async function enrollOfficialAdminCredentialOnce(env, verifiedAdminEmail,
     return {created:false}; // Existing credentials are NEVER overwritten.
   return {created:true};
 }
+
+/** Returns only a version-binding tag, never a verifier or password hash. */
+export async function officialApplicantCredentialTag(env, verifiedEmail) {
+  const email=subject_(verifiedEmail);
+  const row=await authDb_(env).prepare(
+    'SELECT algorithm, disabled_at FROM auth_credentials WHERE subject = ? LIMIT 1'
+  ).bind(email).first();
+  if(!row || row.disabled_at != null || typeof row.algorithm !== 'string' ||
+     !row.algorithm.startsWith(APPLICANT_ALGORITHM_PREFIX)) return null;
+  const tag=row.algorithm.slice(APPLICANT_ALGORITHM_PREFIX.length);
+  return BACKEND_TAG_PATTERN.test(tag) ? tag : null;
+}
+
+/** Validate input without sending password to GAS or returning its value. */
+export function validateOfficialApplicantPassword(value) { password_(value); return true; }

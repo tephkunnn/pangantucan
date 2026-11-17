@@ -1,6 +1,6 @@
 import { officialFirebaseConfigReady, verifyOfficialFirebaseAdminIdentity } from './firebase-identity.js';
-import { officialSessionSchemaReady, createOfficialSession, getOfficialSession, revokeOfficialSession } from './auth-sessions.js';
-import { officialCredentialSchemaReady, officialNativeKdfKnownAnswer, enrollOfficialAdminCredentialOnce } from './auth-credentials.js';
+import { officialSessionSchemaReady, createOfficialSession, getOfficialSession, revokeOfficialSession, revokeOfficialUserSessions } from './auth-sessions.js';
+import { officialCredentialSchemaReady, officialNativeKdfKnownAnswer, enrollOfficialAdminCredentialOnce, enrollOfficialCredential, verifyOfficialCredential, officialApplicantCredentialTag, validateOfficialApplicantPassword } from './auth-credentials.js';
 // 2027 CBMS Pangantucan HRMIS — OFFICIAL CANDIDATE GATEWAY, LOCKED BY DEFAULT.
 // SECURITY NOTE: This is not approved for public applicant traffic. Do not set
 // HRMIS_PORTAL_ENABLED=yes until production GAS authentication, database isolation,
@@ -12,6 +12,7 @@ const ALLOWED = new Set(["addTraining", "dashboardStats", "deleteApplicationDocu
 const MAX_REQUEST_BYTES = 9 * 1024 * 1024;
 const MAX_BACKEND_BYTES = 18 * 1024 * 1024;
 const SENSITIVE_METHODS = new Set(['login','forgotStart','forgotFinish','resendCode','startRegistration','verifyRegistration']);
+const PUBLIC_RPC = new Set(['systemHealth','getPhilippineTime','getPublic','login','logout','startRegistration','verifyRegistration','resendCode','forgotStart','forgotFinish']);
 const json = (value, status=200) => new Response(JSON.stringify(value), {status, headers:{
   'content-type':'application/json; charset=utf-8',
   'cache-control':'no-store',
@@ -1430,7 +1431,84 @@ async function adminOpRouter_(request,env,url){
 }
 // END STEP 52.
 
-
+// STEP 53: Applicant-only PBKDF2 + D1 sessions. No legacy GAS auth token is accepted.
+const APPLICANT_COOKIE='__Host-cbms-applicant';
+const APPLICANT_SUBJECT='applicant:';
+const APPLICANT_MARKER='__d1_applicant__';
+const APPLICANT_TTL=2*60*60;
+const APPLICANT_RPC=new Set([
+  'whoami','getHeaderProfile','getApplicantProfile','updateApplicantProfile','getFormConfig',
+  'listJobs','myApplications','dashboardStats','getApplication','getDocument',
+  'listAttendance','listTrainings','getExamAttempt','myExams','startExam',
+  'submitExam','reportExamMultiTab','submitApplication','finalizeApplication',
+  'uploadDoc','uploadResubmissionDoc','getPersonnelPhotoData'
+]);
+function applicantCookie_(token, clear=false){
+  const base='; Path=/; Secure; HttpOnly; SameSite=Strict';
+  return clear
+    ? APPLICANT_COOKIE+'=; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT'+base
+    : APPLICANT_COOKIE+'='+token+'; Max-Age='+APPLICANT_TTL+base;
+}
+function applicantEmail_(value){
+  if(typeof value!=='string')return null;
+  const email=value.trim().toLowerCase();
+  return email.length<=254 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)?email:null;
+}
+function applicantRequestOrigin_(request,url){
+  return request.headers.get('origin')===url.origin &&
+    request.headers.get('sec-fetch-site')==='same-origin';
+}
+function sameOriginGet_(request){return request.headers.get('sec-fetch-site')==='same-origin';}
+function applicantReady_(env){return env.HRMIS_OFFICIAL_RPC_ENABLED==='yes' &&
+  portalEnabled(env) && backendReady(env) && !!env.AUTH_DB &&
+  !!env.AUTH_IP_LIMITER && !!env.AUTH_ACCOUNT_LIMITER;}
+async function bridgeCall_(env,fn,args,auth){
+  if(!backendReady(env)) throw new Error('Backend bridge unavailable');
+  const payload=JSON.stringify({fn,args,ts:Date.now(),nonce:crypto.randomUUID(),
+    ...(auth?{auth}:{})});
+  const signature=await sign(payload,env.HRMIS_SHARED_SECRET);
+  const response=await fetch(env.GAS_WEB_APP_URL,{
+    method:'POST',redirect:'follow',headers:{'content-type':'text/plain; charset=utf-8'},
+    body:JSON.stringify({payload,signature}),signal:AbortSignal.timeout(30000)
+  });
+  if(!response.ok)throw new Error('Google backend temporarily unavailable');
+  const output=await readLimited(response.body,MAX_BACKEND_BYTES);
+  if(output===null)throw new Error('Backend response exceeded limit');
+  let data;try{data=JSON.parse(decodeUtf8(output));}catch{throw new Error('Invalid backend response');}
+  if(!data || typeof data.ok!=='boolean')throw new Error('Invalid backend response');
+  return data;
+}
+async function applicantStatus_(email,env){
+  const r=await bridgeCall_(env,'officialApplicantRoleStatus',[email]);
+  if(!r.ok || !r.value?.authorized || !r.value?.tag ||
+     r.value.email?.trim().toLowerCase()!==email)return null;
+  return {email,name:String(r.value.name||email).slice(0,200),tag:r.value.tag};
+}
+async function applicantPrincipal_(request,env){
+  const session=await getOfficialSession(env,cookieValue(request,APPLICANT_COOKIE));
+  if(!session || !session.userId.startsWith(APPLICANT_SUBJECT))return null;
+  const email=applicantEmail_(session.userId.slice(APPLICANT_SUBJECT.length));
+  if(!email)return null;
+  const tag=await officialApplicantCredentialTag(env,email);
+  return tag?{email,tag,expiresAt:session.expiresAt}:null;
+}
+async function applicantMe_(request,env){
+  if(!sameOriginGet_(request))return json({ok:false,error:'Origin not permitted'},403);
+  if(!applicantReady_(env))return json({ok:false,error:'Applicant gateway closed'},403);
+  try{
+    const principal=await applicantPrincipal_(request,env);
+    if(!principal)return json({ok:false,error:'Applicant session expired'},401);
+    const status=await applicantStatus_(principal.email,env);
+    if(!status || status.tag!==principal.tag)return json({ok:false,error:'Applicant session expired'},401);
+    return json({ok:true,user:{email:status.email,name:status.name,role:'Applicant'},
+      expiresAt:principal.expiresAt});
+  }catch{return json({ok:false,error:'Applicant authentication unavailable'},503);}
+}
+function randomPlaceholder_(){
+  // GAS never stores the user-selected password. Non-recoverable random sentinel.
+  return crypto.randomUUID()+crypto.randomUUID();
+}
+// END STEP 53.
 
 export default {
  async fetch(request,env) {
@@ -1476,6 +1554,10 @@ export default {
   if (!turnstileReady(env)) return json({ok:false,error:'Turnstile protection is not configured'},503);
   if (url.pathname==='/__gate/verify') return onGateVerify(request,env);
   if (!(await cookieValid(request,env))) return entryRequired(request,env);
+  if (url.pathname==='/api/applicant-auth/me') {
+    if(request.method!=='GET')return json({ok:false,error:'Method not allowed'},405);
+    return applicantMe_(request,env);
+  }
   if (url.pathname.startsWith('/api/admin-auth/')) return adminOpRouter_(request,env,url);
   if (url.pathname==='/api/security-config') {
     if(request.method!=='GET') return json({ok:false,error:'Method not allowed'},405);
@@ -1488,9 +1570,7 @@ export default {
   }
   if(request.method!=='POST') return json({ok:false,error:'Method not allowed'},405);
   if(env.HRMIS_OFFICIAL_RPC_ENABLED!=='yes')return json({ok:false,error:'Operational RPC remains locked'},403);
-  const origin=request.headers.get('origin');
-  if(origin && origin!==url.origin) return json({ok:false,error:'Origin not permitted'},403);
-  if((request.headers.get('sec-fetch-site')||'').toLowerCase()==='cross-site') return json({ok:false,error:'Origin not permitted'},403);
+  if(!applicantRequestOrigin_(request,url)) return json({ok:false,error:'Origin not permitted'},403);
   if(!(request.headers.get('content-type')||'').toLowerCase().startsWith('application/json'))
     return json({ok:false,error:'Expected JSON request'},415);
   const headerLength=Number(request.headers.get('content-length')||0);
@@ -1522,22 +1602,104 @@ export default {
       if(!principal)return json({ok:false,error:'Admin session expired. Please sign in again.'},401);
       adminAssertion={kind:'admin-d1',email:principal.email};
     }
-    const payload=JSON.stringify({fn:body.fn,args:body.args,ts:Date.now(),nonce:crypto.randomUUID(),
-      ...(adminAssertion?{auth:adminAssertion}:{})});
-    const signature=await sign(payload,env.HRMIS_SHARED_SECRET);
-    const backendResponse=await fetch(env.GAS_WEB_APP_URL,{
-      method:'POST',redirect:'follow',headers:{'content-type':'text/plain; charset=utf-8'},
-      body:JSON.stringify({payload,signature}),signal:AbortSignal.timeout(30000)
-    });
-    if(!backendResponse.ok) return json({ok:false,error:'Google backend temporarily unavailable'},502);
-    const output=await readLimited(backendResponse.body,MAX_BACKEND_BYTES);
-    if(output===null) return json({ok:false,error:'Backend reply exceeded limit'},502);
-    let result;
-    try {result=JSON.parse(decodeUtf8(output));}
-    catch{return json({ok:false,error:'Unexpected backend response'},502);}
-    if(!result || typeof result.ok!=='boolean') return json({ok:false,error:'Unexpected backend response'},502);
-    if(!result.ok) return json({ok:false,error:String(result.error||'Operation failed').replace(/[\r\n]/g,' ').slice(0,250)},400);
-    return json({ok:true,value:result.value});
+    // Authentication is cookie-backed. Legacy GAS bearer tokens are forbidden in live RPC.
+    if(body.admin===true && body.applicant===true)
+      return json({ok:false,error:'Conflicting authentication mode'},403);
+    if(body.applicant!==undefined && body.applicant!==true)
+      return json({ok:false,error:'Invalid Applicant mode'},400);
+    if(!PUBLIC_RPC.has(body.fn)){
+      if(body.admin!==true && body.applicant!==true)
+        return json({ok:false,error:'Verified session required'},401);
+      if(body.applicant===true &&
+         (body.args[0]!==APPLICANT_MARKER || !APPLICANT_RPC.has(body.fn)))
+        return json({ok:false,error:'Applicant operation not permitted'},403);
+    }
+    if(body.fn==='login'){
+      if(body.admin || body.applicant || !applicantReady_(env))
+        return json({ok:false,error:'Applicant sign-in unavailable'},403);
+      const [providedEmail,password,loginPortal]=body.args;
+      const email=applicantEmail_(providedEmail);
+      if(!email || typeof password!=='string' || loginPortal!=='applicant')
+        return json({ok:false,error:'Invalid sign-in'},400);
+      try{
+        const accountDigest=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(email));
+        const accountLimited=await env.AUTH_ACCOUNT_LIMITER.limit({key:'app-login:'+encodeB64Url(accountDigest)});
+        if(!accountLimited.success)return json({ok:false,error:'Too many sign-in attempts'},429);
+        const status=await applicantStatus_(email,env);
+        const verified=await verifyOfficialCredential(env,email,password,status?.tag||'');
+        if(!status || !verified)return json({ok:false,error:'Invalid email or password'},401);
+        const session=await createOfficialSession(env,APPLICANT_SUBJECT+email);
+        const response=json({ok:true,value:{token:APPLICANT_MARKER,
+          user:{email,name:status.name,role:'Applicant',ref:email,portal:'applicant'},portal:'applicant'}});
+        response.headers.append('set-cookie',applicantCookie_(session.token));
+        return response;
+      }catch{return json({ok:false,error:'Applicant login temporarily unavailable'},503);}
+    }
+    if(body.fn==='logout'){
+      if(body.admin || body.args[0]!==APPLICANT_MARKER || body.applicant!==true)
+        return json({ok:false,error:'Invalid logout request'},403);
+      let revoked=true;
+      try{
+        const raw=cookieValue(request,APPLICANT_COOKIE);
+        if(raw)revoked=await revokeOfficialSession(env,raw);
+      }catch{revoked=false;}
+      const response=json({ok:revoked,value:{ok:revoked}},revoked?200:503);
+      response.headers.append('set-cookie',applicantCookie_('',true));
+      return response;
+    }
+    if(['startRegistration','verifyRegistration','forgotFinish'].includes(body.fn)){
+      if(body.admin || body.applicant || !applicantReady_(env))
+        return json({ok:false,error:'Registration or reset unavailable'},403);
+      if(!await officialCredentialSchemaReady(env) || !await officialSessionSchemaReady(env))
+        return json({ok:false,error:'Applicant security storage unavailable'},503);
+      const password=body.fn==='startRegistration'?body.args[0]?.password:
+        body.fn==='verifyRegistration'?body.args[3]:body.args[2];
+      try{validateOfficialApplicantPassword(password);}
+      catch{return json({ok:false,error:'Password must meet the security policy (12+ characters).'},400);}
+      let backendArgs;
+      if(body.fn==='startRegistration'){
+        const registration=body.args[0];
+        if(!registration || typeof registration!=='object' || Array.isArray(registration))
+          return json({ok:false,error:'Invalid registration request'},400);
+        backendArgs=[{...registration,password:randomPlaceholder_()}];
+      } else if(body.fn==='verifyRegistration'){
+        if(body.args.length!==4)return json({ok:false,error:'Registration session expired; restart registration'},400);
+        backendArgs=body.args.slice(0,3);
+      } else {
+        backendArgs=[body.args[0],body.args[1],randomPlaceholder_()];
+      }
+      const result=await bridgeCall_(env,body.fn,backendArgs);
+      if(!result.ok)return json({ok:false,error:String(result.error||'Verification failed').slice(0,250)},400);
+      if(body.fn==='startRegistration')return json({ok:true,value:result.value});
+      const email=applicantEmail_(body.args[0]);
+      try{
+        if(!email)throw new Error('Invalid Applicant email');
+        const status=await applicantStatus_(email,env);
+        if(!status)throw new Error('Verified account unavailable');
+        // Password reset changes GAS password fingerprint BEFORE D1, so any old
+        // sessions/credentials fail the GAS-binding check if D1 becomes unavailable.
+        await revokeOfficialUserSessions(env,APPLICANT_SUBJECT+email);
+        await enrollOfficialCredential(env,email,password,status.tag);
+        return json({ok:true,value:result.value});
+      }catch{
+        return json({ok:false,error:body.fn==='verifyRegistration'
+          ?'Account verified, but secure sign-in setup did not finish. Use Forgot Password to recover your account.'
+          :'Email reset was accepted, but secure sign-in update did not finish. Request another password reset after service is restored.'},503);
+      }
+    }
+    let applicantAssertion=null;
+    if(body.applicant===true){
+      if(body.args[0]!==APPLICANT_MARKER || !APPLICANT_RPC.has(body.fn))
+        return json({ok:false,error:'Applicant operation not permitted'},403);
+      const principal=await applicantPrincipal_(request,env);
+      if(!principal)return json({ok:false,error:'Applicant session expired. Please sign in again.'},401);
+      applicantAssertion={kind:'applicant-d1',email:principal.email,tag:principal.tag};
+    }
+    const forwardedArgs=[...body.args];
+    if(body.applicant===true)forwardedArgs[0]=APPLICANT_MARKER;
+    const response=await bridgeCall_(env,body.fn,forwardedArgs,adminAssertion||applicantAssertion);
+    if(!response.ok)return json({ok:false,error:String(response.error||'Operation failed').replace(/[\r\n]/g,' ').slice(0,250)},400);
+    return json({ok:true,value:response.value});
   } catch {
     // Never expose Google IDs, credentials or internal backend stack traces to visitors.
     return json({ok:false,error:'HRMIS gateway unavailable. Please retry.'},502);

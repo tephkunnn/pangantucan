@@ -1339,6 +1339,98 @@ async function officialAdminDashboardRouter_(request,env,url){
 }
 // --- END STEP 51D. ---
 
+// STEP 52: Production Admin authentication. Independent of development/read-only sessions.
+// All Admin HRMIS operations require a D1 cookie + rechecked OFFICIAL Admin role.
+const OFFICIAL_ADMIN_OP_COOKIE='__Host-cbms-admin-operational';
+const OFFICIAL_ADMIN_OP_PREFIX='admin-operational:';
+const OFFICIAL_ADMIN_OP_SENTINEL='__firebase_d1_admin__';
+const OFFICIAL_ADMIN_OP_TTL=15*60;
+function adminOpCookie_(token,clear=false){
+  const base='; Path=/; Secure; HttpOnly; SameSite=Strict';
+  return clear
+    ? OFFICIAL_ADMIN_OP_COOKIE+'=; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT'+base
+    : OFFICIAL_ADMIN_OP_COOKIE+'='+token+'; Max-Age='+OFFICIAL_ADMIN_OP_TTL+base;
+}
+function adminOpEnabled_(env){
+  return portalEnabled(env) && env.HRMIS_OFFICIAL_RPC_ENABLED==='yes' &&
+    backendReady(env) && turnstileReady(env) && officialFirebaseConfigReady(env);
+}
+async function adminOpIdentity_(request,env){
+  const session=await getOfficialSession(env,cookieValue(request,OFFICIAL_ADMIN_OP_COOKIE));
+  if(!session || !session.userId.startsWith(OFFICIAL_ADMIN_OP_PREFIX))return null;
+  const email=session.userId.slice(OFFICIAL_ADMIN_OP_PREFIX.length);
+  if(!email || !await adminBackendRole_(email,env))return null;
+  return {email,expiresAt:Math.min(session.expiresAt,Math.floor(Date.now()/1000)+OFFICIAL_ADMIN_OP_TTL)};
+}
+function adminOpOrigin_(request,url){
+  return request.headers.get('origin')===url.origin &&
+    request.headers.get('sec-fetch-site')==='same-origin';
+}
+async function adminOpRouter_(request,env,url){
+  if(!adminOpEnabled_(env))return json({ok:false,error:'Operational Admin gateway is closed'},403);
+  const action=url.pathname.slice('/api/admin-auth/'.length);
+  if(action==='config' && request.method==='GET'){
+    const key=String(env.HRMIS_FIREBASE_WEB_API_KEY||'');
+    if(!/^AIza[A-Za-z0-9_-]{30,80}$/.test(key))return json({ok:false,error:'Admin sign-in unavailable'},503);
+    return json({ok:true,firebaseWebApiKey:key}); // Firebase client API key is public, NOT a service key.
+  }
+  if(action==='me' && request.method==='GET'){
+    if(request.headers.get('sec-fetch-site')!=='same-origin')return json({ok:false,error:'Origin not permitted'},403);
+    try{
+      const principal=await adminOpIdentity_(request,env);
+      if(!principal)return json({ok:false,error:'Admin session expired. Please sign in again.'},401);
+      return json({ok:true,user:{email:principal.email,name:principal.email,role:'Admin'},
+        token:OFFICIAL_ADMIN_OP_SENTINEL,expiresAt:principal.expiresAt});
+    }catch{return json({ok:false,error:'Admin authorization unavailable'},503);}
+  }
+  if((action!=='login'&&action!=='logout') || request.method!=='POST')
+    return json({ok:false,error:'Not found'},404);
+  if(!adminOpOrigin_(request,url))return json({ok:false,error:'Origin not permitted'},403);
+  if(action==='logout'){
+    const old=cookieValue(request,OFFICIAL_ADMIN_OP_COOKIE);
+    let ok=true;
+    try{if(old)ok=await revokeOfficialSession(env,old);}catch{ok=false;}
+    const response=json({ok},ok?200:503);
+    response.headers.append('set-cookie',adminOpCookie_('',true));
+    return response;
+  }
+  if(!(request.headers.get('content-type')||'').toLowerCase().startsWith('application/json'))
+    return json({ok:false,error:'Expected JSON'},415);
+  if(Number(request.headers.get('content-length')||0)>9000)
+    return json({ok:false,error:'Request too large'},413);
+  if(!env.AUTH_DB||!env.AUTH_IP_LIMITER||!env.AUTH_ACCOUNT_LIMITER)
+    return json({ok:false,error:'Authentication protection unavailable'},503);
+  try{
+    const ip=String(request.headers.get('cf-connecting-ip')||'unknown').slice(0,100);
+    const limit=await env.AUTH_IP_LIMITER.limit({key:'admin-op-login:'+ip});
+    if(!limit.success)return json({ok:false,error:'Too many login attempts'},429);
+    const bytes=await readLimited(request.body,9000);
+    if(!bytes)return json({ok:false,error:'Invalid request'},400);
+    const body=JSON.parse(decodeUtf8(bytes));
+    if(!body || Object.keys(body).some(k=>!['idToken','turnstileToken'].includes(k)) ||
+       typeof body.idToken!=='string' || body.idToken.length>5000 ||
+       typeof body.turnstileToken!=='string' || body.turnstileToken.length>3000)
+      return json({ok:false,error:'Invalid request'},400);
+    const captcha=await siteVerify(body.turnstileToken,env.TURNSTILE_FORM_SECRET,'login',request);
+    if(!captcha.ok)return json({ok:false,error:'Human verification rejected'},403);
+    const identity=await verifyOfficialFirebaseAdminIdentity(body.idToken,env);
+    if(!identity.ok || !identity.emailVerified || !identity.recentlySignedIn)
+      return json({ok:false,error:'Admin identity not approved'},403);
+    const accountLimit=await env.AUTH_ACCOUNT_LIMITER.limit({key:'admin-op-login:'+identity.uid});
+    if(!accountLimit.success)return json({ok:false,error:'Too many login attempts'},429);
+    if(!await adminFirebaseAccount_(body.idToken,identity,env) ||
+       !await adminBackendRole_(identity.email,env))
+      return json({ok:false,error:'OFFICIAL Admin authorization rejected'},403);
+    const session=await createOfficialSession(env,OFFICIAL_ADMIN_OP_PREFIX+identity.email);
+    const response=json({ok:true,token:OFFICIAL_ADMIN_OP_SENTINEL,
+      user:{email:identity.email,name:identity.email,role:'Admin'},sessionMinutes:15});
+    response.headers.append('set-cookie',adminOpCookie_(session.token));
+    return response;
+  }catch{return json({ok:false,error:'Secure Admin login unavailable'},503);}
+}
+// END STEP 52.
+
+
 
 export default {
  async fetch(request,env) {
@@ -1384,6 +1476,7 @@ export default {
   if (!turnstileReady(env)) return json({ok:false,error:'Turnstile protection is not configured'},503);
   if (url.pathname==='/__gate/verify') return onGateVerify(request,env);
   if (!(await cookieValid(request,env))) return entryRequired(request,env);
+  if (url.pathname.startsWith('/api/admin-auth/')) return adminOpRouter_(request,env,url);
   if (url.pathname==='/api/security-config') {
     if(request.method!=='GET') return json({ok:false,error:'Method not allowed'},405);
     return json({ok:true,formSiteKey:env.TURNSTILE_FORM_SITE_KEY});
@@ -1394,6 +1487,7 @@ export default {
     return addHeaders(await env.ASSETS.fetch(request));
   }
   if(request.method!=='POST') return json({ok:false,error:'Method not allowed'},405);
+  if(env.HRMIS_OFFICIAL_RPC_ENABLED!=='yes')return json({ok:false,error:'Operational RPC remains locked'},403);
   const origin=request.headers.get('origin');
   if(origin && origin!==url.origin) return json({ok:false,error:'Origin not permitted'},403);
   if((request.headers.get('sec-fetch-site')||'').toLowerCase()==='cross-site') return json({ok:false,error:'Origin not permitted'},403);
@@ -1416,7 +1510,20 @@ export default {
         CAPTCHA_METHOD_ACTION[body.fn],request);
       if(!verified.ok) return json({ok:false,error:REJECT_CAPTCHA},403);
     }
-    const payload=JSON.stringify({fn:body.fn,args:body.args,ts:Date.now(),nonce:crypto.randomUUID()});
+    // Only explicit Admin-mode calls carry a Worker-verified principal.
+    // The browser-supplied marker is NEVER itself an authorization credential.
+    if(body.admin!==undefined && body.admin!==true)return json({ok:false,error:'Invalid Admin mode'},400);
+    let adminAssertion=null;
+    if(body.admin===true){
+      if(body.args[0]!==OFFICIAL_ADMIN_OP_SENTINEL ||
+         ['login','logout','startRegistration','verifyRegistration','forgotStart','forgotFinish','resendCode'].includes(body.fn))
+        return json({ok:false,error:'Admin request not permitted'},403);
+      const principal=await adminOpIdentity_(request,env);
+      if(!principal)return json({ok:false,error:'Admin session expired. Please sign in again.'},401);
+      adminAssertion={kind:'admin-d1',email:principal.email};
+    }
+    const payload=JSON.stringify({fn:body.fn,args:body.args,ts:Date.now(),nonce:crypto.randomUUID(),
+      ...(adminAssertion?{auth:adminAssertion}:{})});
     const signature=await sign(payload,env.HRMIS_SHARED_SECRET);
     const backendResponse=await fetch(env.GAS_WEB_APP_URL,{
       method:'POST',redirect:'follow',headers:{'content-type':'text/plain; charset=utf-8'},
@@ -1437,4 +1544,3 @@ export default {
   }
  }
 };
-

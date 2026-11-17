@@ -15,7 +15,10 @@ const BACKEND_TAG_PATTERN = /^[A-Za-z0-9_-]{43}$/;
 const KDF_ITERATIONS = 600_000;
 const KDF_BYTES = 32;
 const SALT_BYTES = 24;
-const MIN_PASSWORD_LENGTH = 12;
+// Applicant accounts: 6+ characters, no uppercase/numeric/special-character mandate.
+// Administrative enrollment remains 12+ characters (independent policy).
+const MIN_APPLICANT_PASSWORD_LENGTH = 6;
+const MIN_ADMIN_PASSWORD_LENGTH = 12;
 const MAX_PASSWORD_BYTES = 1024;
 const encoder = new TextEncoder();
 
@@ -36,8 +39,8 @@ function subject_(email) {
     throw new Error('Invalid OFFICIAL account subject');
   return s;
 }
-function password_(value) {
-  if (typeof value !== 'string' || value.length < MIN_PASSWORD_LENGTH ||
+function password_(value, minLength = MIN_APPLICANT_PASSWORD_LENGTH) {
+  if (typeof value !== 'string' || value.length < minLength ||
       encoder.encode(value).length > MAX_PASSWORD_BYTES || /[\u0000-\u001f\u007f]/.test(value))
     throw new Error('Password does not meet the OFFICIAL security policy');
   return value;
@@ -160,7 +163,7 @@ export async function officialNativeKdfKnownAnswer() {
  */
 export async function enrollOfficialAdminCredentialOnce(env, verifiedAdminEmail, newPassword) {
   const email = subject_(verifiedAdminEmail);
-  const password = password_(newPassword);
+  const password = password_(newPassword, MIN_ADMIN_PASSWORD_LENGTH);
   const pepper = pepper_(env);
   const salt = crypto.getRandomValues(new Uint8Array(SALT_BYTES));
   const verifier = await derive_(password, pepper, salt, KDF_ITERATIONS);

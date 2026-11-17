@@ -1655,7 +1655,7 @@ export default {
       const password=body.fn==='startRegistration'?body.args[0]?.password:
         body.fn==='verifyRegistration'?body.args[3]:body.args[2];
       try{validateOfficialApplicantPassword(password);}
-      catch{return json({ok:false,error:'Password must meet the security policy (12+ characters).'},400);}
+      catch{return json({ok:false,error:'Applicant password must contain at least 6 characters (no uppercase, number or symbol required).'},400);}
       let backendArgs;
       if(body.fn==='startRegistration'){
         const registration=body.args[0];

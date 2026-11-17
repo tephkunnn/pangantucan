@@ -1320,7 +1320,7 @@ async function executeRun_(fn,args,attempt){
       response=await fetch('/api/rpc',{
         method:'POST',credentials:'same-origin',cache:'no-store',
         headers:{'content-type':'application/json','accept':'application/json'},
-        body:JSON.stringify({fn:fn,args:args,...(captcha?{turnstileToken:captcha.value}:{})}),
+        body:JSON.stringify({fn:fn,args:args,...(args[0]===HRMIS_ADMIN_OP_MARKER_?{admin:true}:{}),...(captcha?{turnstileToken:captcha.value}:{})}),
         signal:controller.signal
       });
     }finally{clearTimeout(timer);}
@@ -1533,6 +1533,36 @@ async function restorePortalSession_(p){
  return false;
 }
 function scr(n){['login','privacy','reg','ver','fp','fp2'].forEach(x=>$('s_'+x).classList.toggle('hide',x!==n));$('lbox').classList.toggle('wide',n==='privacy');['err','perr','rerr','verr','ferr','f2err'].forEach(i=>$(i).textContent='');reAnim_($('s_'+n),'panel-enter');hrmisShowCaptchaForScreen_(n).catch(e=>clientError_('Human verification: '+e.message));}
+// STEP 52: OFFICIAL Firebase -> D1 Admin authentication (no token in web storage).
+const HRMIS_ADMIN_OP_MARKER_='__firebase_d1_admin__'; // UI-only marker, NEVER a credential.
+async function adminOpCall_(action,payload){
+  const init={cache:'no-store',credentials:'same-origin',headers:{'accept':'application/json'}};
+  if(payload!==undefined){
+    init.method='POST';init.headers['content-type']='application/json';
+    init.body=JSON.stringify(payload);
+  }
+  const res=await fetch('/api/admin-auth/'+action,init);
+  let result;try{result=await res.json();}catch{throw new Error('Admin authentication gateway unavailable.');}
+  if(!res.ok || result.ok!==true)throw new Error(result.error||'Admin authorization rejected.');
+  return result;
+}
+async function adminOpLogin_(email,password){
+  const config=await adminOpCall_('config');
+  const site=String(config.firebaseWebApiKey||'');
+  if(!/^AIza[A-Za-z0-9_-]{30,80}$/.test(site))throw new Error('Admin sign-in not configured.');
+  const captcha=await hrmisCaptchaToken_('login');
+  try{
+    const resp=await fetch('https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key='+encodeURIComponent(site),{
+      method:'POST',headers:{'content-type':'application/json'},cache:'no-store',
+      body:JSON.stringify({email,password,returnSecureToken:true})
+    });
+    const data=await resp.json();
+    if(!resp.ok || typeof data.idToken!=='string')throw new Error('Firebase Admin sign-in rejected.');
+    return await adminOpCall_('login',{idToken:data.idToken,turnstileToken:captcha.value});
+  }finally{hrmisCaptchaReset_(captcha.form);}
+}
+// END STEP 52.
+
 async function submitLogin(){
  const err=$('err'),btn=$('goBtn');
  err.textContent='';
@@ -1542,7 +1572,7 @@ async function submitLogin(){
  if(!password){err.textContent='⚠ Please enter your password.';notify_('Please enter your password.','warning','Login incomplete');$('pw').focus();return;}
  try{
   if(btn){btn.disabled=true;btn.textContent='Signing in…';}
-  const r=await run('login',email,password,portal);
+  const r=portal==='admin'?await adminOpLogin_(email,password):await run('login',email,password,portal);
   token=r.token;me=r.user;
   clearTok();
   saveTok(token,portal);
@@ -1554,6 +1584,7 @@ async function submitLogin(){
   notify_(msg,'error','Login failed',5200);
   reAnim_($('lbox'),'panel-enter');
  }finally{
+  if(portal==='admin')$('pw').value=''; // Do not retain Firebase Admin password in page DOM.
   if(btn){btn.disabled=false;btn.textContent='Log in';}
  }
 }
@@ -1605,8 +1636,12 @@ async function doLogout(){
  me=null;
  portal='applicant';
 
- const logoutTokens=[currentToken,saved].filter((v,i,a)=>v&&a.indexOf(v)===i);
- await Promise.all(logoutTokens.map(t=>run('logout',t).catch(()=>{})));
+  if(currentToken===HRMIS_ADMIN_OP_MARKER_ || saved===HRMIS_ADMIN_OP_MARKER_){
+    await adminOpCall_('logout',{}).catch(()=>{});
+  } else {
+    const logoutTokens=[currentToken,saved].filter((v,i,a)=>v&&a.indexOf(v)===i);
+    await Promise.all(logoutTokens.map(t=>run('logout',t).catch(()=>{})));
+  }
 
  // Reset the interface in-place instead of location.reload(), which can produce
  // a blank Google Apps Script iframe after logout.
@@ -3434,8 +3469,8 @@ async function mark(t,i,n,s){await run('markAttendance',token,t,i,n,s);loadAtt()
   scr('login');setPortal('applicant');return;
  }
  try{
-  const u=await run('whoami',t);
-  const expected=p==='admin'?'Admin':'Applicant';
+  const u=p==='admin'?(await adminOpCall_('me')).user:await run('whoami',t);
+   const expected=p==='admin'?'Admin':'Applicant';
   if(!u||u.role!==expected)throw new Error('Saved session role does not match the active portal.');
   token=t;me=u;portal=p;
   start(section);
